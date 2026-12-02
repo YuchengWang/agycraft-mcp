@@ -5,6 +5,7 @@ import {
   readdir,
   readFile,
   rename,
+  rm,
   stat,
   unlink,
   writeFile,
@@ -13,14 +14,22 @@ import { dirname, join } from "node:path";
 import {
   estimateTokenCosts,
   findModelEntry,
+  isZeroTokenUnknownLifecycleEvent,
+  normalizeModelId,
   WINDOW_MS,
   type UsageWindow,
 } from "../analyzers/token-window.js";
 import {
+  collectCliLogSignals,
+  resolveAuthModeFromCliLogs,
+} from "../collectors/cli-log.js";
+import {
   getAgyBrainDir,
   getAgyHistoryPath,
   getDefaultGeminiTelemetryPath,
+  getPackageVersion,
   getRollupsDir,
+  getSaltFilePath,
   getUsageLogPath,
 } from "../paths.js";
 import {
@@ -29,8 +38,18 @@ import {
   sanitizeUsagePayload,
   type UsageRecord,
 } from "../privacy.js";
-import { buildConversationProjectIndex, extractStructuralTimestampMs } from "../collectors/transcript-meta.js";
-import type { AuthMode, ModelEntry } from "../types.js";
+import {
+  buildConversationProjectIndex,
+  extractStructuralTimestampMs,
+  extractTranscriptExplicitModel,
+  isPlaceholderOrUnknownModel,
+} from "../collectors/transcript-meta.js";
+import type {
+  AuthMode,
+  ModelEntry,
+  ModelsSnapshot,
+  NormalizationRules,
+} from "../types.js";
 
 export type TimeSeriesGranularity = "hourly" | "daily" | "weekly" | "monthly";
 
@@ -54,6 +73,7 @@ export interface RollupBucketEntry extends RollupCounters {
   project_hash: string | null;
   auth_mode: AuthMode;
   model?: string;
+  estimated_requests?: number;
   session_hashes: string[];
 }
 
@@ -64,22 +84,20 @@ export interface HourlyRollupFile {
   buckets: Record<string, RollupBucketEntry[]>;
 }
 
-export interface PeriodRollupFile {
-  v: number;
-  granularity: Exclude<TimeSeriesGranularity, "hourly">;
-  updated_at: string;
-  buckets: Record<string, RollupBucketEntry[]>;
-}
-
 export interface SourceWatermark {
   mtime_ms: number;
   byte_offset: number;
   last_step_index?: number;
+  last_ts_count?: number;
+  last_model?: string;
   updated_at: string;
 }
 
 export interface WatermarksFile {
   v: number;
+  fingerprint?: string;
+  pkg_version?: string;
+  models_fingerprint?: string;
   salt_fingerprint?: string;
   sources: Record<string, SourceWatermark>;
 }
@@ -109,6 +127,8 @@ export interface QueryRollupsOptions {
   saltPath?: string;
   salt?: string;
   models?: ModelEntry[];
+  normalizationRules?: NormalizationRules;
+  pkgVersion?: string;
   window: UsageWindow;
   granularity: TimeSeriesGranularity;
   product?: "agy" | "gemini-cli" | "all";
@@ -122,6 +142,8 @@ export interface QueryRollupsOptions {
   lockTimeoutMs?: number;
   coldBrainDays?: number;
   transcriptAuthMode?: AuthMode;
+  cliLogDir?: string | null;
+  hasMixedAuth?: boolean;
 }
 
 export interface RollupQueryResult {
@@ -132,6 +154,7 @@ export interface RollupQueryResult {
     cache_hit_rate_pct: number;
     unattributed_sessions_excluded: number;
   };
+  cost_breakdown?: RollupWindowCostSummary;
 }
 
 const STALE_LOCK_MS = 10_000;
@@ -139,6 +162,44 @@ const DEFAULT_COLD_BRAIN_DAYS = 30;
 
 function computeSaltFingerprint(salt: string): string {
   return createHash("sha256").update(salt).digest("hex").slice(0, 12);
+}
+
+export function computeModelsFingerprint(
+  input:
+    | {
+        models?: ModelEntry[];
+        normalization_rules?: NormalizationRules;
+      }
+    | ModelsSnapshot,
+): string {
+  const models = Array.isArray(input.models) ? input.models : [];
+  const payload = {
+    normalization_rules: input.normalization_rules ?? null,
+    models: models
+      .map((m) => ({
+        id: m.id,
+        api_model_id: m.api_model_id,
+        aliases: m.aliases ?? [],
+        lifecycle: m.lifecycle,
+        pricing: m.pricing,
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id)),
+  };
+  return createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 12);
+}
+
+async function cleanupRollupsDirKeepLock(rollupsDir: string): Promise<void> {
+  try {
+    const entries = await readdir(rollupsDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.name === ".rollup.lock") {
+        continue;
+      }
+      await rm(join(rollupsDir, entry.name), { recursive: true, force: true });
+    }
+  } catch {
+    // Directory may not exist yet
+  }
 }
 
 export function isReadonlyEnv(explicit?: boolean): boolean {
@@ -442,6 +503,7 @@ function mergeRecordIntoBucket(
   bucketKey: string,
   record: UsageRecord,
   catalog: ModelEntry[],
+  rules?: NormalizationRules,
 ): void {
   let entries = bucketsMap[bucketKey];
   if (!entries) {
@@ -450,7 +512,7 @@ function mergeRecordIntoBucket(
   }
   const authMode = record.auth_mode ?? "unknown";
   const projectHash = record.project_hash ?? null;
-  const modelKey = record.model || "unknown";
+  const modelKey = normalizeModelId(record.model || "unknown", catalog, rules);
   let target = entries.find(
     (e) =>
       e.product === record.product &&
@@ -488,14 +550,18 @@ function mergeRecordIntoBucket(
       outputTokens: record.output_tokens,
     },
     catalog,
+    rules,
   );
 
-  const matchedEntry = findModelEntry(record.model, catalog);
+  const matchedEntry = findModelEntry(record.model, catalog, rules);
   const kvMinTokens = matchedEntry?.specs?.implicit_cache_min_tokens ?? 4096;
   const isColdBelowKv =
     kvMinTokens > 0 && reqInput > 0 && reqInput < kvMinTokens && cacheRead === 0;
 
   target.requests += 1;
+  if (record.data_quality === "estimated_from_cli_log") {
+    target.estimated_requests = (target.estimated_requests ?? 0) + 1;
+  }
   target.uncached_input_tokens += uncached;
   target.cache_read_tokens += cacheRead;
   target.input_tokens += reqInput;
@@ -630,10 +696,8 @@ export async function queryRollups(
   const rollupsDir = options.rollupsDir ?? getRollupsDir();
   const hourlyDir = join(rollupsDir, "hourly");
   const watermarksPath = join(rollupsDir, "watermarks.json");
-  const dailyPath = join(rollupsDir, "daily.json");
-  const weeklyPath = join(rollupsDir, "weekly.json");
-  const monthlyPath = join(rollupsDir, "monthly.json");
   const catalog = options.models ?? [];
+  const rules = options.normalizationRules;
   const tz = normalizeTimezone(options.timezone);
   const maxBuckets = Math.max(1, Math.min(90, options.maxBuckets ?? 31));
 
@@ -662,17 +726,16 @@ export async function queryRollups(
   }
 
   try {
+    const pkgVersion = options.pkgVersion ?? getPackageVersion();
+    const modelsFingerprint = computeModelsFingerprint({
+      models: catalog,
+      normalization_rules: rules,
+    });
     const saltFingerprint = computeSaltFingerprint(salt);
+    const currentFingerprint = `${pkgVersion}:${modelsFingerprint}:${saltFingerprint}`;
     const wmRes = await safeReadJson<WatermarksFile>(watermarksPath);
-    const dailyRes = await safeReadJson<PeriodRollupFile>(dailyPath);
-    const weeklyRes = await safeReadJson<PeriodRollupFile>(weeklyPath);
-    const monthlyRes = await safeReadJson<PeriodRollupFile>(monthlyPath);
 
-    let corruptDetected =
-      wmRes.status === "corrupt" ||
-      dailyRes.status === "corrupt" ||
-      weeklyRes.status === "corrupt" ||
-      monthlyRes.status === "corrupt";
+    let corruptDetected = wmRes.status === "corrupt";
 
     let existingHourlyFiles: string[] = [];
     try {
@@ -680,6 +743,16 @@ export async function queryRollups(
       existingHourlyFiles = files.filter((f) => /^\d{4}-\d{2}\.json$/.test(f)).sort();
     } catch {
       existingHourlyFiles = [];
+    }
+
+    let hasLegacyPeriodFiles = false;
+    try {
+      const rootFiles = await readdir(rollupsDir);
+      hasLegacyPeriodFiles = rootFiles.some(
+        (f) => f === "daily.json" || f === "weekly.json" || f === "monthly.json",
+      );
+    } catch {
+      hasLegacyPeriodFiles = false;
     }
 
     let legacySchemaDetected = false;
@@ -697,28 +770,22 @@ export async function queryRollups(
     }
 
     const hasExistingDiskRollups =
-      wmRes.status === "ok" ||
-      dailyRes.status === "ok" ||
-      weeklyRes.status === "ok" ||
-      monthlyRes.status === "ok" ||
-      existingHourlyFiles.length > 0;
+      wmRes.status === "ok" || existingHourlyFiles.length > 0 || hasLegacyPeriodFiles;
 
-    const saltMismatch =
+    const fingerprintMismatch =
       hasExistingDiskRollups &&
       (wmRes.status !== "ok" ||
         wmRes.data.v !== 2 ||
-        wmRes.data.salt_fingerprint !== saltFingerprint);
+        wmRes.data.fingerprint !== currentFingerprint);
 
-    const rebuildRequired = corruptDetected || saltMismatch || legacySchemaDetected;
+    const rebuildRequired =
+      corruptDetected || fingerprintMismatch || legacySchemaDetected;
 
     interface PassResult {
       fallbackToCleanMemory: boolean;
       watermarks: WatermarksFile;
       hourlyCache: Map<string, HourlyRollupFile>;
       dirtyHourlyMonths: Set<string>;
-      dailyData: PeriodRollupFile;
-      weeklyData: PeriodRollupFile;
-      monthlyData: PeriodRollupFile;
       anyNewData: boolean;
     }
 
@@ -734,10 +801,20 @@ export async function queryRollups(
         useDiskRollups && wmRes.status === "ok" && wmRes.data.sources
           ? {
               v: 2,
+              fingerprint: currentFingerprint,
+              pkg_version: pkgVersion,
+              models_fingerprint: modelsFingerprint,
               salt_fingerprint: saltFingerprint,
               sources: { ...wmRes.data.sources },
             }
-          : { v: 2, salt_fingerprint: saltFingerprint, sources: {} };
+          : {
+              v: 2,
+              fingerprint: currentFingerprint,
+              pkg_version: pkgVersion,
+              models_fingerprint: modelsFingerprint,
+              salt_fingerprint: saltFingerprint,
+              sources: {},
+            };
 
       const hourlyCache = new Map<string, HourlyRollupFile>();
       const dirtyHourlyMonths = new Set<string>();
@@ -780,19 +857,6 @@ export async function queryRollups(
         }
       }
 
-      const dailyData: PeriodRollupFile =
-        useDiskRollups && dailyRes.status === "ok" && dailyRes.data.buckets
-          ? dailyRes.data
-          : { v: 2, granularity: "daily", updated_at: new Date(nowMs).toISOString(), buckets: {} };
-      const weeklyData: PeriodRollupFile =
-        useDiskRollups && weeklyRes.status === "ok" && weeklyRes.data.buckets
-          ? weeklyRes.data
-          : { v: 2, granularity: "weekly", updated_at: new Date(nowMs).toISOString(), buckets: {} };
-      const monthlyData: PeriodRollupFile =
-        useDiskRollups && monthlyRes.status === "ok" && monthlyRes.data.buckets
-          ? monthlyRes.data
-          : { v: 2, granularity: "monthly", updated_at: new Date(nowMs).toISOString(), buckets: {} };
-
       let anyNewData = !useDiskRollups && rebuildRequired;
 
       const ingestRecords = async (newRecords: UsageRecord[]): Promise<void> => {
@@ -803,17 +867,11 @@ export async function queryRollups(
           }
           const monthKey = getUtcMonthKey(tsMs);
           const hourKey = getUtcHourKey(tsMs);
-          const dayKey = formatBucketKey(tsMs, "daily", "UTC");
-          const weekKey = formatBucketKey(tsMs, "weekly", "UTC");
 
           const hourlyFile = await loadHourlyMonth(monthKey);
-          mergeRecordIntoBucket(hourlyFile.buckets, hourKey, r, catalog);
+          mergeRecordIntoBucket(hourlyFile.buckets, hourKey, r, catalog, rules);
           hourlyFile.updated_at = new Date(nowMs).toISOString();
           dirtyHourlyMonths.add(monthKey);
-
-          mergeRecordIntoBucket(dailyData.buckets, dayKey, r, catalog);
-          mergeRecordIntoBucket(weeklyData.buckets, weekKey, r, catalog);
-          mergeRecordIntoBucket(monthlyData.buckets, monthKey, r, catalog);
           anyNewData = true;
         }
       };
@@ -839,9 +897,6 @@ export async function queryRollups(
             watermarks,
             hourlyCache,
             dirtyHourlyMonths,
-            dailyData,
-            weeklyData,
-            monthlyData,
             anyNewData,
           };
         }
@@ -875,9 +930,6 @@ export async function queryRollups(
             watermarks,
             hourlyCache,
             dirtyHourlyMonths,
-            dailyData,
-            weeklyData,
-            monthlyData,
             anyNewData,
           };
         }
@@ -888,6 +940,69 @@ export async function queryRollups(
           updated_at: new Date(nowMs).toISOString(),
         };
         anyNewData = true;
+      }
+
+      // 2b. Collect cli-*.log auth channel signals & background lightweight calls
+      const prevBgWm = useDiskRollups ? watermarks.sources["cli_log_bg"] : undefined;
+      const prevMaxTs = prevBgWm?.last_step_index ?? 0;
+      const cliSinceMs = prevMaxTs > 0 ? Math.max(0, prevMaxTs - 60_000) : undefined;
+      const effectiveCliLogDir =
+        options.cliLogDir !== undefined
+          ? options.cliLogDir
+          : options.brainDir !== undefined && !process.env.AGYCRAFT_CLI_LOG_DIR
+            ? null
+            : undefined;
+      const cliLogs =
+        effectiveCliLogDir === null
+          ? { authEvents: [], backgroundRecords: [], filesScanned: 0 }
+          : await collectCliLogSignals({
+              cliLogDir: effectiveCliLogDir,
+              sinceMs: cliSinceMs,
+              nowMs,
+              salt,
+              fallbackAuthMode: options.transcriptAuthMode,
+              hasMixedAuth: options.hasMixedAuth,
+            });
+
+      if (cliLogs.backgroundRecords.length > 0) {
+        const hasTsCount = prevBgWm?.last_ts_count !== undefined;
+        const prevAtMaxCount = prevBgWm?.last_ts_count ?? 0;
+        let seenAtPrevMax = 0;
+        const freshBg = cliLogs.backgroundRecords.filter((r) => {
+          const ts = Date.parse(r.ts);
+          if (Number.isNaN(ts)) return false;
+          if (ts > prevMaxTs) return true;
+          if (hasTsCount && ts === prevMaxTs) {
+            seenAtPrevMax += 1;
+            return seenAtPrevMax > prevAtMaxCount;
+          }
+          return false;
+        });
+        if (freshBg.length > 0) {
+          if (!canWrite && useDiskRollups && hasExistingDiskRollups && !prevBgWm) {
+            return {
+              fallbackToCleanMemory: true,
+              watermarks,
+              hourlyCache,
+              dirtyHourlyMonths,
+              anyNewData,
+            };
+          }
+          await ingestRecords(freshBg);
+          const maxBgTs = freshBg.reduce((mx, r) => Math.max(mx, Date.parse(r.ts) || 0), prevMaxTs);
+          const countAtMaxTs = cliLogs.backgroundRecords.reduce(
+            (cnt, r) => (Date.parse(r.ts) === maxBgTs ? cnt + 1 : cnt),
+            0,
+          );
+          watermarks.sources["cli_log_bg"] = {
+            mtime_ms: maxBgTs,
+            byte_offset: freshBg.length,
+            last_step_index: maxBgTs,
+            last_ts_count: countAtMaxTs,
+            updated_at: new Date(nowMs).toISOString(),
+          };
+          anyNewData = true;
+        }
       }
 
       // 3. Incremental AGY brain transcripts (skip cold > 30d dirs)
@@ -940,42 +1055,117 @@ export async function queryRollups(
               watermarks,
               hourlyCache,
               dirtyHourlyMonths,
-              dailyData,
-              weeklyData,
-              monthlyData,
               anyNewData,
             };
           }
 
           const projectHash = projectIndex.get(sessionId) ?? null;
-          let maxStepIndex = prevWm?.last_step_index ?? -1;
-          const parsedRecords: UsageRecord[] = [];
+          const prevLastStep = inc.resetRequired ? -1 : (prevWm?.last_step_index ?? -1);
+          let maxStepIndex = prevLastStep;
+          let lastSeenModel: string | null = inc.resetRequired ? null : (prevWm?.last_model ?? null);
+          const parsedEvents: Record<string, unknown>[] = [];
+          const modelFreq = new Map<string, number>();
 
           for (const line of inc.lines) {
             const trimmed = line.trim();
             if (!trimmed) continue;
-            let parsed: Record<string, unknown>;
             try {
-              parsed = JSON.parse(trimmed) as Record<string, unknown>;
+              const obj = JSON.parse(trimmed) as Record<string, unknown>;
+              parsedEvents.push(obj);
+              const uObj =
+                obj.usage && typeof obj.usage === "object" && !Array.isArray(obj.usage)
+                  ? (obj.usage as Record<string, unknown>)
+                  : {};
+              const typeUpper = typeof obj.type === "string" ? obj.type.toUpperCase() : "";
+              const em = extractTranscriptExplicitModel(obj, uObj);
+              if (
+                typeUpper !== "CHECKPOINT" &&
+                em !== null &&
+                !isPlaceholderOrUnknownModel(em)
+              ) {
+                modelFreq.set(em, (modelFreq.get(em) ?? 0) + 1);
+              }
             } catch {
               continue;
             }
+          }
+
+          let dominantModel: string | null = null;
+          let dominantCount = 0;
+          for (const [m, count] of modelFreq.entries()) {
+            if (count > dominantCount) {
+              dominantCount = count;
+              dominantModel = m;
+            }
+          }
+
+          if (
+            lastSeenModel === null &&
+            dominantModel === null &&
+            prevWm &&
+            !inc.resetRequired &&
+            prevWm.byte_offset > 0
+          ) {
+            try {
+              const headText = await readFile(transcriptPath, "utf8");
+              const headFreq = new Map<string, number>();
+              for (const rawLine of headText.split("\n")) {
+                const t = rawLine.trim();
+                if (!t) continue;
+                try {
+                  const hObj = JSON.parse(t) as Record<string, unknown>;
+                  const hUsage =
+                    hObj.usage && typeof hObj.usage === "object" && !Array.isArray(hObj.usage)
+                      ? (hObj.usage as Record<string, unknown>)
+                      : {};
+                  const hType = typeof hObj.type === "string" ? hObj.type.toUpperCase() : "";
+                  const hm = extractTranscriptExplicitModel(hObj, hUsage);
+                  if (hType !== "CHECKPOINT" && hm !== null && !isPlaceholderOrUnknownModel(hm)) {
+                    headFreq.set(hm, (headFreq.get(hm) ?? 0) + 1);
+                  }
+                } catch {
+                  continue;
+                }
+              }
+              let headTopCount = 0;
+              for (const [hm, hCount] of headFreq.entries()) {
+                if (hCount > headTopCount) {
+                  headTopCount = hCount;
+                  dominantModel = hm;
+                }
+              }
+            } catch {
+              // Ignore fallback read failure
+            }
+          }
+
+          const parsedRecords: UsageRecord[] = [];
+
+          for (const parsed of parsedEvents) {
+            const usageObj =
+              parsed.usage && typeof parsed.usage === "object" && !Array.isArray(parsed.usage)
+                ? (parsed.usage as Record<string, unknown>)
+                : {};
+            const typeStr = typeof parsed.type === "string" ? parsed.type.toUpperCase() : "";
+            const explicitModel = extractTranscriptExplicitModel(parsed, usageObj);
+            if (
+              typeStr !== "CHECKPOINT" &&
+              explicitModel !== null &&
+              !isPlaceholderOrUnknownModel(explicitModel)
+            ) {
+              lastSeenModel = explicitModel;
+            }
+
             const stepIdx = typeof parsed.step_index === "number" ? parsed.step_index : undefined;
             if (
               stepIdx !== undefined &&
-              prevWm?.last_step_index !== undefined &&
-              stepIdx <= prevWm.last_step_index
+              prevLastStep >= 0 &&
+              stepIdx <= prevLastStep
             ) {
               continue;
             }
             const tsMs = extractStructuralTimestampMs(parsed);
             if (tsMs === null || tsMs > nowMs + 60_000) continue;
-
-            const typeStr = typeof parsed.type === "string" ? parsed.type.toUpperCase() : "";
-            const usageObj =
-              parsed.usage && typeof parsed.usage === "object" && !Array.isArray(parsed.usage)
-                ? (parsed.usage as Record<string, unknown>)
-                : {};
             const num = (...vals: unknown[]): number => {
               for (const v of vals) {
                 if (v === null || v === undefined || v === "") continue;
@@ -1004,6 +1194,20 @@ export async function queryRollups(
             if (stepIdx !== undefined && stepIdx > maxStepIndex) {
               maxStepIndex = stepIdx;
             }
+
+            const attributedModel =
+              typeStr === "CHECKPOINT" || !explicitModel
+                ? (lastSeenModel ?? dominantModel ?? "unknown")
+                : explicitModel;
+
+            const resolvedAuthMode =
+              cliLogs.authEvents.length > 0 || options.hasMixedAuth
+                ? resolveAuthModeFromCliLogs(cliLogs.authEvents, tsMs, {
+                    fallbackAuthMode: options.transcriptAuthMode ?? "unknown",
+                    hasMixedAuth: options.hasMixedAuth,
+                  })
+                : (options.transcriptAuthMode ?? "unknown");
+
             parsedRecords.push(
               sanitizeUsagePayload(
                 {
@@ -1011,7 +1215,7 @@ export async function queryRollups(
                   provider: "antigravity",
                   product: "agy",
                   session_id: sessionId,
-                  model: parsed.model ?? usageObj.model ?? "unknown",
+                  model: attributedModel,
                   input_tokens: rawInput,
                   cache_read_tokens: rawCacheRead,
                   output_tokens: rawOutput,
@@ -1019,7 +1223,7 @@ export async function queryRollups(
                   tool_calls: 0,
                   turn_index: stepIdx ?? 0,
                   project_hash: projectHash,
-                  auth_mode: options.transcriptAuthMode ?? "unknown",
+                  auth_mode: resolvedAuthMode,
                 },
                 salt,
               ),
@@ -1031,6 +1235,7 @@ export async function queryRollups(
             mtime_ms: inc.mtimeMs,
             byte_offset: inc.newOffset,
             ...(maxStepIndex >= 0 ? { last_step_index: maxStepIndex } : {}),
+            ...(lastSeenModel ? { last_model: lastSeenModel } : {}),
             updated_at: new Date(nowMs).toISOString(),
           };
           anyNewData = true;
@@ -1042,9 +1247,6 @@ export async function queryRollups(
         watermarks,
         hourlyCache,
         dirtyHourlyMonths,
-        dailyData,
-        weeklyData,
-        monthlyData,
         anyNewData,
       };
     };
@@ -1058,21 +1260,13 @@ export async function queryRollups(
       watermarks,
       hourlyCache,
       dirtyHourlyMonths,
-      dailyData,
-      weeklyData,
-      monthlyData,
       anyNewData,
     } = passResult;
 
     // Persist dirty rollups and watermarks atomically if writable
     if (canWrite && anyNewData) {
       if (rebuildRequired) {
-        for (const oldFile of existingHourlyFiles) {
-          const oldMonth = oldFile.replace(/\.json$/, "");
-          if (!dirtyHourlyMonths.has(oldMonth)) {
-            await unlink(join(hourlyDir, oldFile)).catch(() => undefined);
-          }
-        }
+        await cleanupRollupsDirKeepLock(rollupsDir);
       }
       for (const monthKey of dirtyHourlyMonths) {
         const hf = hourlyCache.get(monthKey);
@@ -1080,12 +1274,6 @@ export async function queryRollups(
           await atomicWriteJson(join(hourlyDir, `${monthKey}.json`), hf);
         }
       }
-      dailyData.updated_at = new Date(nowMs).toISOString();
-      weeklyData.updated_at = new Date(nowMs).toISOString();
-      monthlyData.updated_at = new Date(nowMs).toISOString();
-      await atomicWriteJson(dailyPath, dailyData);
-      await atomicWriteJson(weeklyPath, weeklyData);
-      await atomicWriteJson(monthlyPath, monthlyData);
       await atomicWriteJson(watermarksPath, watermarks);
     }
 
@@ -1142,12 +1330,13 @@ export async function queryRollups(
           const repriced = entry.model
             ? estimateTokenCosts(
                 {
-                  model: entry.model,
+                  model: normalizeModelId(entry.model, catalog, rules),
                   uncachedInputTokens: entry.uncached_input_tokens,
                   cacheReadTokens: entry.cache_read_tokens,
                   outputTokens: entry.output_tokens,
                 },
                 catalog,
+                rules,
               )
             : null;
           const entryTotalUsd = repriced ? repriced.totalUsd : entry.estimated_total_usd;
@@ -1212,6 +1401,17 @@ export async function queryRollups(
     const truncated = allBuckets.length > maxBuckets;
     const returned = truncated ? allBuckets.slice(-maxBuckets) : allBuckets;
 
+    const costBreakdown =
+      options.window === "5h" || options.window === "24h" || options.window === "7d"
+        ? aggregateHourlyFilesToCostWindow(
+            [...hourlyCache.values()],
+            options.window,
+            catalog,
+            nowMs,
+            rules,
+          )
+        : undefined;
+
     return {
       time_series: returned,
       time_series_meta: {
@@ -1232,8 +1432,334 @@ export async function queryRollups(
             : 0,
         unattributed_sessions_excluded: unattributedSessions.size,
       },
+      ...(costBreakdown ? { cost_breakdown: costBreakdown } : {}),
     };
   } finally {
     await releaseLock(lockPath);
   }
+}
+
+export type CostSummaryWindow = "5h" | "24h" | "7d";
+
+export interface ModelAuthCostRow {
+  model: string;
+  auth_mode: AuthMode;
+  lifecycle: string;
+  deprecated_date: string | null;
+  replacement_model_id: string | null;
+  requests: number;
+  estimated_requests: number;
+  uncached_input_tokens: number;
+  cache_read_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cache_hit_rate_pct: number;
+  estimated_total_usd: number;
+  estimated_cache_savings_usd: number;
+  rate_limit_429_count: number;
+}
+
+export interface AuthChannelCostGroup {
+  auth_mode: AuthMode;
+  label: string;
+  requests: number;
+  total_tokens: number;
+  estimated_total_usd: number;
+  estimated_cache_savings_usd: number;
+  rate_limit_429_count: number;
+}
+
+export interface DeprecatedModelInUse {
+  model: string;
+  lifecycle: string;
+  deprecated_date: string | null;
+  replacement_model_id: string | null;
+  requests: number;
+}
+
+export interface RollupWindowCostSummary {
+  window: CostSummaryWindow;
+  by_model_auth: ModelAuthCostRow[];
+  by_auth_channel: AuthChannelCostGroup[];
+  deprecated_models_in_use: DeprecatedModelInUse[];
+  rate_limit_429_count: number;
+  total_requests: number;
+  total_tokens: number;
+}
+
+export interface ReadRollupCostSummaryResult {
+  has_cache: boolean;
+  windows: Record<CostSummaryWindow, RollupWindowCostSummary>;
+}
+
+function getAuthChannelLabel(authMode: AuthMode): string {
+  switch (authMode) {
+    case "google_oauth":
+      return "Shadow Cost (Shared Quota Pressure)";
+    case "gcp_adc":
+    case "api_key":
+      return "Estimated GCP / API Spend";
+    default:
+      return "Unattributed Est.";
+  }
+}
+
+export function aggregateHourlyFilesToCostWindow(
+  hourlyFiles: HourlyRollupFile[],
+  window: CostSummaryWindow,
+  catalog: ModelEntry[],
+  nowMs: number,
+  rules?: NormalizationRules,
+): RollupWindowCostSummary {
+  const cutoffMs = nowMs - WINDOW_MS[window];
+  const modelAuthMap = new Map<string, ModelAuthCostRow>();
+  const authGroupMap = new Map<AuthMode, AuthChannelCostGroup>();
+  const deprecatedMap = new Map<string, DeprecatedModelInUse>();
+
+  let totalRequests = 0;
+  let totalTokens = 0;
+  let total429 = 0;
+
+  for (const hf of hourlyFiles) {
+    for (const [hourUtcKey, entries] of Object.entries(hf.buckets)) {
+      const hourMs = Date.parse(hourUtcKey);
+      if (
+        Number.isNaN(hourMs) ||
+        hourMs + 3600_000 <= cutoffMs ||
+        hourMs > nowMs + 3600_000
+      ) {
+        continue;
+      }
+
+      for (const entry of entries) {
+        const canonicalModel = normalizeModelId(entry.model ?? "unknown", catalog, rules);
+        const matchedEntry = findModelEntry(canonicalModel, catalog, rules);
+        const lifecycle = matchedEntry?.lifecycle ?? "active";
+        const deprecatedDate = matchedEntry?.deprecated_date ?? null;
+        const replacementModelId = matchedEntry?.replacement_model_id ?? null;
+
+        const isZeroUnknown = isZeroTokenUnknownLifecycleEvent({
+          model: canonicalModel,
+          input_tokens: entry.input_tokens,
+          cache_read_tokens: entry.cache_read_tokens,
+          output_tokens: entry.output_tokens,
+        });
+
+        const repriced = isZeroUnknown
+          ? { totalUsd: 0, cacheSavingsUsd: 0 }
+          : estimateTokenCosts(
+              {
+                model: canonicalModel,
+                uncachedInputTokens: entry.uncached_input_tokens,
+                cacheReadTokens: entry.cache_read_tokens,
+                outputTokens: entry.output_tokens,
+              },
+              catalog,
+              rules,
+            );
+
+        const authMode: AuthMode = entry.auth_mode ?? "unknown";
+        if (!isZeroUnknown) {
+          const key = `${canonicalModel}\u0000${authMode}`;
+          let row = modelAuthMap.get(key);
+          if (!row) {
+            row = {
+              model: canonicalModel,
+              auth_mode: authMode,
+              lifecycle,
+              deprecated_date: deprecatedDate,
+              replacement_model_id: replacementModelId,
+              requests: 0,
+              estimated_requests: 0,
+              uncached_input_tokens: 0,
+              cache_read_tokens: 0,
+              input_tokens: 0,
+              output_tokens: 0,
+              total_tokens: 0,
+              cache_hit_rate_pct: 0,
+              estimated_total_usd: 0,
+              estimated_cache_savings_usd: 0,
+              rate_limit_429_count: 0,
+            };
+            modelAuthMap.set(key, row);
+          }
+
+          row.requests += entry.requests;
+          row.estimated_requests += entry.estimated_requests ?? 0;
+          row.uncached_input_tokens += entry.uncached_input_tokens;
+          row.cache_read_tokens += entry.cache_read_tokens;
+          row.input_tokens += entry.input_tokens;
+          row.output_tokens += entry.output_tokens;
+          row.total_tokens += entry.total_tokens;
+          row.estimated_total_usd += repriced.totalUsd;
+          row.estimated_cache_savings_usd += repriced.cacheSavingsUsd;
+          row.rate_limit_429_count += entry.rate_limit_429_count;
+        }
+
+        let group = authGroupMap.get(authMode);
+        if (!group) {
+          group = {
+            auth_mode: authMode,
+            label: getAuthChannelLabel(authMode),
+            requests: 0,
+            total_tokens: 0,
+            estimated_total_usd: 0,
+            estimated_cache_savings_usd: 0,
+            rate_limit_429_count: 0,
+          };
+          authGroupMap.set(authMode, group);
+        }
+        group.requests += entry.requests;
+        group.total_tokens += entry.total_tokens;
+        group.estimated_total_usd += repriced.totalUsd;
+        group.estimated_cache_savings_usd += repriced.cacheSavingsUsd;
+        group.rate_limit_429_count += entry.rate_limit_429_count;
+
+        if (!isZeroUnknown && (lifecycle === "deprecated" || lifecycle === "removed")) {
+          const dep = deprecatedMap.get(canonicalModel) ?? {
+            model: canonicalModel,
+            lifecycle,
+            deprecated_date: deprecatedDate,
+            replacement_model_id: replacementModelId,
+            requests: 0,
+          };
+          dep.requests += entry.requests;
+          deprecatedMap.set(canonicalModel, dep);
+        }
+
+        totalRequests += entry.requests;
+        totalTokens += entry.total_tokens;
+        total429 += entry.rate_limit_429_count;
+      }
+    }
+  }
+
+  const byModelAuth = [...modelAuthMap.values()]
+    .map((r) => ({
+      ...r,
+      estimated_total_usd: round4(r.estimated_total_usd),
+      estimated_cache_savings_usd: round4(r.estimated_cache_savings_usd),
+      cache_hit_rate_pct:
+        r.input_tokens > 0
+          ? Math.round((r.cache_read_tokens / r.input_tokens) * 1000) / 10
+          : 0,
+    }))
+    .sort((a, b) => b.estimated_total_usd - a.estimated_total_usd || b.total_tokens - a.total_tokens);
+
+  const authOrder: Record<string, number> = {
+    google_oauth: 0,
+    gcp_vertex_adc: 1,
+    gcp_adc: 1,
+    gemini_api_key: 2,
+    api_key: 2,
+    vertex_express_key: 3,
+    unknown: 99,
+  };
+  const byAuthChannel = [...authGroupMap.values()]
+    .map((g) => ({
+      ...g,
+      estimated_total_usd: round4(g.estimated_total_usd),
+      estimated_cache_savings_usd: round4(g.estimated_cache_savings_usd),
+    }))
+    .sort((a, b) => (authOrder[a.auth_mode] ?? 50) - (authOrder[b.auth_mode] ?? 50));
+
+  return {
+    window,
+    by_model_auth: byModelAuth,
+    by_auth_channel: byAuthChannel,
+    deprecated_models_in_use: [...deprecatedMap.values()].sort(
+      (a, b) => b.requests - a.requests,
+    ),
+    rate_limit_429_count: total429,
+    total_requests: totalRequests,
+    total_tokens: totalTokens,
+  };
+}
+
+async function readSaltReadonly(
+  rollupsDir: string,
+  explicitSalt?: string,
+  explicitSaltPath?: string,
+): Promise<string | null> {
+  if (explicitSalt && explicitSalt.trim().length > 0) {
+    return explicitSalt.trim();
+  }
+  const candidates = [
+    ...(explicitSaltPath ? [explicitSaltPath] : []),
+    join(dirname(rollupsDir), ".salt"),
+    ...(rollupsDir === getRollupsDir() ? [getSaltFilePath()] : []),
+  ];
+  for (const candidate of candidates) {
+    try {
+      const content = (await readFile(candidate, "utf8")).trim();
+      if (content.length > 0) {
+        return content;
+      }
+    } catch {
+      // Ignore missing candidate
+    }
+  }
+  return null;
+}
+
+/**
+ * Ultra-fast, zero-write, lock-free reader for doctor cost_summary.
+ * Only reads current-month (and boundary previous-month) hourly/YYYY-MM.json files.
+ * Never scans brainDir, never acquires locks, and never writes to disk.
+ * Ignores stale/mismatched fingerprint caches cleanly without migration.
+ */
+export async function readRollupCostSummary(options?: {
+  rollupsDir?: string;
+  models?: ModelEntry[];
+  normalizationRules?: NormalizationRules;
+  pkgVersion?: string;
+  saltPath?: string;
+  salt?: string;
+  nowMs?: number;
+}): Promise<ReadRollupCostSummaryResult> {
+  const nowMs = options?.nowMs ?? Date.now();
+  const rollupsDir = options?.rollupsDir ?? getRollupsDir();
+  const hourlyDir = join(rollupsDir, "hourly");
+  const watermarksPath = join(rollupsDir, "watermarks.json");
+  const catalog = options?.models ?? [];
+  const rules = options?.normalizationRules;
+  const pkgVersion = options?.pkgVersion ?? getPackageVersion();
+  const modelsFingerprint = computeModelsFingerprint({
+    models: catalog,
+    normalization_rules: rules,
+  });
+
+  const wmRes = await safeReadJson<WatermarksFile>(watermarksPath);
+  let fingerprintValid = false;
+  if (wmRes.status === "ok" && wmRes.data.v === 2 && typeof wmRes.data.fingerprint === "string") {
+    const salt = await readSaltReadonly(rollupsDir, options?.salt, options?.saltPath);
+    if (salt !== null) {
+      const expectedFp = `${pkgVersion}:${modelsFingerprint}:${computeSaltFingerprint(salt)}`;
+      fingerprintValid = wmRes.data.fingerprint === expectedFp;
+    } else {
+      fingerprintValid = wmRes.data.fingerprint.startsWith(`${pkgVersion}:${modelsFingerprint}:`);
+    }
+  }
+
+  const hourlyFiles: HourlyRollupFile[] = [];
+  if (fingerprintValid) {
+    const monthKeys = [...new Set([getUtcMonthKey(nowMs), getUtcMonthKey(nowMs - WINDOW_MS["7d"])])];
+    for (const mk of monthKeys) {
+      const res = await safeReadJson<HourlyRollupFile>(join(hourlyDir, `${mk}.json`));
+      if (res.status === "ok" && res.data.v === 2 && res.data.buckets) {
+        hourlyFiles.push(res.data);
+      }
+    }
+  }
+
+  const hasCache = fingerprintValid && hourlyFiles.length > 0;
+  return {
+    has_cache: hasCache,
+    windows: {
+      "5h": aggregateHourlyFilesToCostWindow(hourlyFiles, "5h", catalog, nowMs, rules),
+      "24h": aggregateHourlyFilesToCostWindow(hourlyFiles, "24h", catalog, nowMs, rules),
+      "7d": aggregateHourlyFilesToCostWindow(hourlyFiles, "7d", catalog, nowMs, rules),
+    },
+  };
 }

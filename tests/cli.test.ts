@@ -1,8 +1,14 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runDoctor, formatDoctorReport } from "../src/cli/doctor.js";
+import {
+  runDoctor,
+  formatDoctorReport,
+  runDoctorCost,
+  formatDoctorCostReport,
+} from "../src/cli/doctor.js";
+import { main as cliMain } from "../src/index.js";
 import {
   runPreflight,
   formatPreflightReport,
@@ -10,6 +16,8 @@ import {
 } from "../src/cli/preflight.js";
 import { buildSetupInstructions } from "../src/cli/setup.js";
 import { clearLocalData } from "../src/cli/clear-local-data.js";
+import { getPackageVersion, getSnapshotsDir } from "../src/paths.js";
+import { computeModelsFingerprint } from "../src/storage/rollups.js";
 
 describe("CLI commands (doctor, setup, clear-local-data)", () => {
   let tempDir: string;
@@ -183,5 +191,199 @@ describe("CLI commands (doctor, setup, clear-local-data)", () => {
     expect(errRes.ok).toBe(false);
     expect(errRes.exit_code).toBe(1);
     expect(errRes.error).toContain("network timeout");
+  });
+
+  it("doctor reports cold cost_summary info and hot grouped costs, deprecated model warn, and 429 preflight hint", async () => {
+    const rollupsDir = join(tempDir, "rollups");
+    const hourlyDir = join(rollupsDir, "hourly");
+    const nowMs = Date.parse("2026-12-01T12:00:00.000Z");
+
+    // 1. Cold state (no rollups cache) -> info check without scanning brainDir
+    const coldReport = await runDoctor({
+      cwd: tempDir,
+      homeDir: tempDir,
+      env: {},
+      mcpConfigPaths: [],
+      settingsJsonPaths: [],
+      skipBinaryChecks: true,
+      rollupsDir,
+      nowMs,
+    });
+    const coldCostCheck = coldReport.checks.find((c) => c.id === "cost_summary");
+    expect(coldCostCheck?.severity).toBe("info");
+
+    // 2. Warm hourly cache with google_oauth + gcp_adc + deprecated model + 429
+    await mkdir(hourlyDir, { recursive: true });
+    await writeFile(
+      join(hourlyDir, "2026-12.json"),
+      JSON.stringify({
+        v: 2,
+        month: "2026-12",
+        updated_at: "2026-12-01T11:30:00.000Z",
+        buckets: {
+          "2026-12-01T11:00:00Z": [
+            {
+              product: "agy",
+              project_hash: null,
+              auth_mode: "google_oauth",
+              model: "gemini-4-hydrogen",
+              session_hashes: ["hash_secret_1"],
+              requests: 2,
+              uncached_input_tokens: 100000,
+              cache_read_tokens: 0,
+              input_tokens: 100000,
+              output_tokens: 10000,
+              thinking_tokens: 0,
+              total_tokens: 110000,
+              error_count: 0,
+              rate_limit_429_count: 0,
+              below_kv_cache_threshold_requests: 0,
+              estimated_total_usd: 0.08,
+              estimated_cache_savings_usd: 0,
+            },
+            {
+              product: "gemini-cli",
+              project_hash: null,
+              auth_mode: "gcp_adc",
+              model: "gemini-3.8-flash",
+              session_hashes: ["hash_secret_2"],
+              requests: 1,
+              uncached_input_tokens: 50000,
+              cache_read_tokens: 0,
+              input_tokens: 50000,
+              output_tokens: 5000,
+              thinking_tokens: 0,
+              total_tokens: 55000,
+              error_count: 1,
+              rate_limit_429_count: 1,
+              below_kv_cache_threshold_requests: 0,
+              estimated_total_usd: 0.11,
+              estimated_cache_savings_usd: 0,
+            },
+          ],
+        },
+      }),
+      "utf8",
+    );
+
+    const bundledModels = JSON.parse(
+      await readFile(join(getSnapshotsDir(), "models.json"), "utf8"),
+    ) as Parameters<typeof computeModelsFingerprint>[0];
+    const modelsFp = computeModelsFingerprint(bundledModels);
+    const pkgVer = getPackageVersion();
+    await writeFile(
+      join(rollupsDir, "watermarks.json"),
+      JSON.stringify({
+        v: 2,
+        fingerprint: `${pkgVer}:${modelsFp}:testsalt1234`,
+        pkg_version: pkgVer,
+        models_fingerprint: modelsFp,
+        salt_fingerprint: "testsalt1234",
+        sources: {},
+      }),
+      "utf8",
+    );
+
+    const hotReport = await runDoctor({
+      cwd: tempDir,
+      homeDir: tempDir,
+      env: {},
+      mcpConfigPaths: [],
+      settingsJsonPaths: [],
+      skipBinaryChecks: true,
+      rollupsDir,
+      nowMs,
+    });
+    const hotCostCheck = hotReport.checks.find((c) => c.id === "cost_summary");
+    expect(hotCostCheck?.severity).toBe("warn");
+    expect(hotCostCheck?.detail).toContain("Shadow Cost (Shared Quota Pressure)");
+    expect(hotCostCheck?.detail).toContain("Estimated GCP / API Spend");
+    expect(hotCostCheck?.fix_hint).toContain("npx agycraft-mcp preflight");
+
+    const depCheck = hotReport.checks.find((c) => c.id === "deprecated_model_in_use");
+    expect(depCheck?.severity).toBe("warn");
+    expect(depCheck?.detail).toContain("gemini-3.8-flash");
+    expect(depCheck?.fix_hint).toContain("gemini-4-hydrogen");
+
+    // Privacy check: never exposes session_hash or tempDir paths in cost checks
+    expect(JSON.stringify(hotCostCheck)).not.toContain("hash_secret_1");
+    expect(JSON.stringify(hotCostCheck)).not.toContain(tempDir);
+  });
+
+  it("runDoctorCost returns readonly Canonical Model x Auth Mode breakdown without PII or hashes", async () => {
+    const usageLogPath = join(tempDir, "usage.jsonl");
+    const rollupsDir = join(tempDir, "rollups");
+    const saltPath = join(tempDir, ".salt");
+    const nowMs = Date.parse("2026-12-01T12:00:00.000Z");
+
+    await writeFile(
+      usageLogPath,
+      [
+        JSON.stringify({
+          ts: "2026-12-01T10:00:00.000Z",
+          provider: "antigravity",
+          product: "agy",
+          session_id: "raw-session-secret",
+          workspace_dir: "/tmp/secret-workspace-path",
+          model: "gemini-4-hydrogen-medium",
+          input_tokens: 100_000,
+          output_tokens: 10_000,
+          auth_mode: "google_oauth",
+        }),
+        JSON.stringify({
+          ts: "2026-12-01T11:00:00.000Z",
+          provider: "anthropic",
+          product: "agy",
+          session_id: "raw-session-secret-2",
+          model: "claude-sonnet-4-5@20250929",
+          input_tokens: 50_000,
+          output_tokens: 5_000,
+          auth_mode: "gcp_adc",
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const costReport = await runDoctorCost({
+      window: "5h",
+      homeDir: tempDir,
+      env: {},
+      rollupsDir,
+      usageLogPath,
+      geminiOtelPath: join(tempDir, "missing-otel.jsonl"),
+      brainDir: null,
+      historyPath: null,
+      cliLogDir: null,
+      saltPath,
+      nowMs,
+    });
+
+    expect(costReport.window).toBe("5h");
+    expect(costReport.total_requests).toBe(2);
+    expect(costReport.auth_groups).toHaveLength(2);
+    expect(costReport.by_model_auth.some((r) => r.model === "gemini-4-hydrogen")).toBe(true);
+    expect(costReport.by_model_auth.some((r) => r.model === "claude-sonnet-4-5")).toBe(true);
+
+    const formatted = formatDoctorCostReport(costReport);
+    expect(formatted).toContain("Shadow Cost (Shared Quota Pressure)");
+    expect(formatted).toContain("Estimated GCP / API Spend");
+
+    const serialized = JSON.stringify(costReport) + formatted;
+    expect(serialized).not.toContain("session_hash");
+    expect(serialized).not.toContain("project_hash");
+    expect(serialized).not.toContain("/tmp/secret-workspace-path");
+    expect(serialized).not.toContain(tempDir);
+
+    // Invalid --window flag exits with code 1
+    const prevExit = process.exitCode;
+    const origErr = console.error;
+    console.error = () => {};
+    try {
+      await cliMain(["doctor", "--cost", "--window", "99d"]);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      console.error = origErr;
+      process.exitCode = prevExit;
+    }
   });
 });

@@ -119,7 +119,8 @@ AGYCRAFT_CONFIG_DIR=./sandbox_repo/.agycraft AGYCRAFT_BRAIN_DIR=none npx -y agyc
 | Command | Description |
 | :--- | :--- |
 | `agycraft-mcp` | Start Stdio MCP Server (default) |
-| `agycraft-mcp doctor [--json]` | Run offline preflight & context hygiene checks |
+| `agycraft-mcp doctor [--auth-mode <channel>] [--json]` | Run offline preflight, channel isolation, & context hygiene checks |
+| `agycraft-mcp doctor --cost [--window 5h\|24h\|7d\|30d\|all] [--json]` | Inspect readonly cost breakdown by Canonical Model × Auth Mode (`Shadow Cost` vs `Estimated GCP / API Spend`) |
 | `agycraft-mcp preflight [--json]` | Live cloud status guard against `status.json` (`MODELCRAFT_STATUS_URL` / `MODELCRAFT_DATA_URL`); exits `1` on degraded, active incidents, 429/503 sources, or timeout |
 | `agycraft-mcp setup` | Print opt-in AGY Hook, Gemini CLI OTel (`logPrompts: false`), & sandbox snippets |
 | `agycraft-mcp record` | Append whitelisted numeric hook payload from stdin (hashes `workspace_dir`/`cwd` into `project_hash`) |
@@ -134,10 +135,10 @@ AGYCRAFT_CONFIG_DIR=./sandbox_repo/.agycraft AGYCRAFT_BRAIN_DIR=none npx -y agyc
    - Parameters: `window` (`"24h" | "7d"`, default `"24h"`), `scope` (`"global" | "project"`), `transcript_path`, `loopThreshold` (default `4`), `workspace_dir`, `timezone`.
    - Returns `behavior_summary` (`avg_input_tokens_per_request`, `cache_hit_rate_pct`, `estimated_cache_savings_usd`, `light_model_request_share_pct`, `heavy_model_request_share_pct`, `top_models`, `peak_hours`, `project_share_of_global_pct`, `auth_context`) and `executive_summary` in a single call, with gentle compaction guidance when KV cache hit rate `>= 85%` and Python/data `.geminiignore` exclusions.
 3. **`diagnose_error`**
-   - Parameters: `error_text` (required), `product` (`"agy" | "cli" | "api" | "web"`), `doctor_summary`.
-   - Covers 5 fault domains + Structured Output/Function Calling + 4 granular GCP/Vertex AI rules (`gcp-vertex-api-disabled`, `gcp-adc-expired`, `gcp-vertex-iam-or-location`, `gcp-vpc-sc-blocked`) with BigQuery/GCS 400/403 anti-false-positive protection.
+   - Parameters: `error_text` (required), `product` (`"agy" | "cli" | "api" | "web"`), `auth_mode` (optional explicit channel ID/alias), `doctor_summary`.
+   - Driven by `ChannelRegistry` (`channels.json`), covering 4-channel `429 RESOURCE_EXHAUSTED` isolation (`google_oauth`, `gcp_vertex_adc`, `gemini_api_key`, `vertex_express_key`), 5 fault domains, Structured Output/Function Calling, and 4 granular GCP/Vertex AI rules (`gcp-vertex-api-disabled`, `gcp-adc-expired`, `gcp-vertex-iam-or-location`, `gcp-vpc-sc-blocked`) with BigQuery/GCS 400/403 anti-false-positive protection.
 4. **`lookup_model_guide`**
-   - Parameters: `task`, `model_id`, `provider` (`"google" | "antigravity" | "all"`), `include_history` (boolean).
+   - Parameters: `task`, `model_id`, `provider` (`"google" | "antigravity" | "anthropic" | "all"`), `include_history` (boolean).
 5. **`get_ecosystem_status`**
    - Parameters: `plan` (`"free" | "pro" | "ultra"`), `product` (`"agy" | "cli" | "api" | "web"`), `timezone`, `scope` (`"global" | "project"`), `workspace_dir`, `auth_mode`.
    - Includes readonly `auth_context` mixed-auth isolation (`google_oauth`, `gcp_adc`, `api_key`) alongside live upstream status and PT midnight / rolling 5h/7d reset countdowns.
@@ -167,6 +168,18 @@ Special thanks to **Dr. Jessica Rudd** — Google Developer Expert (GDE) in GenA
 | Detection Latency (`get_saving_recommendations`) | — | **2.86 ms** | Sub-3 ms overhead |
 
 ## Release History / Changelog
+
+### `v0.2.1` (2026-12-02)
+
+- **`doctor --cost` Channel-Isolated Cost Audit & Deprecation Alerts**: Added `agycraft-mcp doctor --cost [--window 5h|24h|7d|30d|all] [--json]` and `doctor --json` `cost_summary` / `deprecated_model_in_use` checks, strictly separating `Shadow Cost (Shared Quota Pressure)` (`google_oauth`), `Estimated GCP / API Spend` (`gcp_adc`), and `Unattributed Est.` (`unknown`) by Canonical Model × Auth Mode with zero `session_hash`, `project_hash`, or local path exposure.
+- **Canonical Model Registry & `unknown` Attribution**: Unified model IDs to canonical catalog entries (`gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.5-flash-lite`, `claude-sonnet-5-5`, etc.) and eliminated `unknown` gaps for AGY `CHECKPOINT` events and `MODEL_TIER_FLASH_LITE` CLI background logs (`0` `unknown` in live `analyze_token_usage`).
+- **Anthropic Provider & Deprecation Guidance**: Added `provider: "anthropic"` support (`claude-sonnet-5-5`, `claude-sonnet-4-5`, `claude-opus-4-6`, `claude-haiku-4-5`) to `lookup_model_guide`, filtered deprecated `gemini-3.8-flash` from `task: "planning"`, and resolved legacy `gemini-3-8-flash` aliases with migration warnings (`-> gemini-4-hydrogen`).
+- **Dynamic `ChannelRegistry` (`channels.json`) & 4-Channel Isolation**: Added data-driven `ChannelRegistry` (supporting both `channels` and `auth_channels` schemas in `channels.json`), `doctor --auth-mode <channel>` isolation checks, per-channel `channel_reports` in `get_saving_recommendations`, and 4-channel `diagnose_error` routing (`google_oauth`, `gcp_vertex_adc`, `gemini_api_key`, `vertex_express_key`).
+- **Verification & Release Verdict**: Verified on **Node `v20.20.2`** and **Node `v22.21.1`** with **94/94 unit tests passing** across 8 test files, plus real-project (`AGYCRAFT_READONLY=1`, live `modelcraft-web/public/data/v1/`), zero-code dynamic channel extension (`mock_enterprise_oidc`), and isolated sandbox E2E verification — **Go** for release.
+  - [verification/v0.2.1/ENVIRONMENT.md](verification/v0.2.1/ENVIRONMENT.md)
+  - [verification/v0.2.1/cli-e2e-cases.md](verification/v0.2.1/cli-e2e-cases.md)
+  - [verification/v0.2.1/mcp-e2e-cases.md](verification/v0.2.1/mcp-e2e-cases.md)
+  - [verification/v0.2.1/EVALUATION.md](verification/v0.2.1/EVALUATION.md)
 
 ### `v0.2.0` (2026-12-02)
 

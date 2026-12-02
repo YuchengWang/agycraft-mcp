@@ -1,5 +1,10 @@
 import type { UsageRecord } from "../collectors/agy-hook.js";
-import type { AuthMode, ModelEntry } from "../types.js";
+import type {
+  AuthMode,
+  FallbackPricingConfig,
+  ModelEntry,
+  NormalizationRules,
+} from "../types.js";
 
 export type UsageWindow = "5h" | "24h" | "7d" | "30d" | "all";
 
@@ -70,35 +75,412 @@ const DEFAULT_PRICING = {
   output_per_1m_usd: 10.0,
 };
 
+const GENERIC_CODENAMES = new Set([
+  "flash",
+  "flash-lite",
+  "live",
+  "pro",
+  "lite",
+  "mini",
+  "nano",
+  "ultra",
+  "2.5 pro",
+  "2.5 flash",
+  "2.0 flash",
+  "2.0 flash-lite",
+  "1.5 pro",
+  "1.5 flash",
+]);
+
+export interface NormalizedModelInfo {
+  canonicalId: string;
+  thinkingTier?: string;
+  isPlaceholder: boolean;
+}
+
+const MAX_RULE_PATTERN_LENGTH = 256;
+
+const DEFAULT_FALLBACK_PRICING: FallbackPricingConfig = {
+  default: {
+    input_per_1m_usd: DEFAULT_PRICING.input_per_1m_usd,
+    cached_ratio: 0.25,
+    output_per_1m_usd: DEFAULT_PRICING.output_per_1m_usd,
+    tier: "medium",
+  },
+  rules: [
+    { match_any: ["opus"], input_per_1m_usd: 15.0, cached_ratio: 0.1, output_per_1m_usd: 75.0, tier: "high" },
+    { match_any: ["haiku"], input_per_1m_usd: 0.8, cached_ratio: 0.1, output_per_1m_usd: 4.0, tier: "low" },
+    { match_any: ["claude", "sonnet"], input_per_1m_usd: 3.0, cached_ratio: 0.1, output_per_1m_usd: 15.0, tier: "medium" },
+    { match_any: ["flash-lite", "lite"], input_per_1m_usd: 0.1, cached_ratio: 0.25, output_per_1m_usd: 0.4, tier: "low" },
+    { match_any: ["flash", "hydrogen"], input_per_1m_usd: 0.3, cached_ratio: 0.25, output_per_1m_usd: 2.5, tier: "low" },
+    { match_any: ["neon", "carbon"], input_per_1m_usd: 2.0, cached_ratio: 0.25, output_per_1m_usd: 12.0, tier: "high" },
+    { match_any: ["pro"], input_per_1m_usd: 1.25, cached_ratio: 0.25, output_per_1m_usd: 10.0, tier: "high" },
+  ],
+};
+
+const DEFAULT_NORMALIZATION_RULES: NormalizationRules = {
+  rules_version: 1,
+  placeholder_prefixes: ["MODEL_PLACEHOLDER_"],
+  enum_mappings: {
+    MODEL_TIER_FLASH_LITE: "gemini-3.5-flash-lite",
+    SIR_FLASH_LITE: "gemini-3.5-flash-lite",
+    MODEL_TIER_FLASH: "gemini-3.8-flash",
+  },
+  prefix_strip_patterns: [
+    "^(?:projects/[^/]+/locations/[^/]+/(?:publishers/[^/]+/)?models/|publishers/[^/]+/models/|models/)",
+  ],
+  suffix_strip_patterns: [
+    { pattern: "-tiered-([a-z0-9-]+)$", capture_thinking_tier_group: 1 },
+    { pattern: "-(low|medium|high|xhigh)$", capture_thinking_tier_group: 1 },
+    { pattern: "(?:@|-)\\d{8}$" },
+    { pattern: "-preview(?:-\\d{2}-\\d{2})?$" },
+    { pattern: "-sonar$" },
+  ],
+  version_format_rules: [
+    { pattern: "^(gemini-(?:omni-)?)(\\d+)-(\\d+)(?=-|$)", replace: "$1$2.$3" },
+    { pattern: "^(claude-(?:[a-z]+-)?)(\\d+)\\.(\\d+)(?=-|$)", replace: "$1$2-$3" },
+  ],
+  fallback_pricing: DEFAULT_FALLBACK_PRICING,
+};
+
+interface CompiledSuffixRule {
+  regex: RegExp;
+  captureTierGroup?: number;
+}
+
+interface CompiledVersionRule {
+  regex: RegExp;
+  replace: string;
+}
+
+export interface CompiledNormalizationRules {
+  placeholderPrefixes: string[];
+  enumMappings: Map<string, string>;
+  prefixStripPatterns: RegExp[];
+  suffixStripPatterns: CompiledSuffixRule[];
+  versionFormatRules: CompiledVersionRule[];
+  fallbackPricing: FallbackPricingConfig;
+}
+
+const compiledRulesCache = new WeakMap<NormalizationRules, CompiledNormalizationRules>();
+let defaultCompiledRules: CompiledNormalizationRules | null = null;
+
+function safeCompileRegExp(pattern: string, flags = "i"): RegExp | null {
+  if (
+    typeof pattern !== "string" ||
+    pattern.length === 0 ||
+    pattern.length > MAX_RULE_PATTERN_LENGTH
+  ) {
+    return null;
+  }
+  try {
+    return new RegExp(pattern, flags);
+  } catch {
+    return null;
+  }
+}
+
+export function compileNormalizationRules(
+  rules?: NormalizationRules,
+): CompiledNormalizationRules {
+  if (!rules) {
+    if (!defaultCompiledRules) {
+      defaultCompiledRules = compileNormalizationRules(DEFAULT_NORMALIZATION_RULES);
+    }
+    return defaultCompiledRules;
+  }
+
+  const cached = compiledRulesCache.get(rules);
+  if (cached) {
+    return cached;
+  }
+
+  const placeholderPrefixes = (
+    rules.placeholder_prefixes?.length
+      ? rules.placeholder_prefixes
+      : DEFAULT_NORMALIZATION_RULES.placeholder_prefixes!
+  ).map((p) => p.toUpperCase());
+
+  const enumMappings = new Map<string, string>();
+  const rawEnums = rules.enum_mappings ?? DEFAULT_NORMALIZATION_RULES.enum_mappings!;
+  for (const [k, v] of Object.entries(rawEnums)) {
+    if (typeof k === "string" && typeof v === "string" && k.trim() && v.trim()) {
+      enumMappings.set(k.trim().toUpperCase(), v.trim());
+    }
+  }
+
+  const rawPrefixes =
+    rules.prefix_strip_patterns ?? DEFAULT_NORMALIZATION_RULES.prefix_strip_patterns!;
+  const prefixStripPatterns: RegExp[] = [];
+  for (const p of rawPrefixes) {
+    const compiled = safeCompileRegExp(p, "i");
+    if (compiled) {
+      prefixStripPatterns.push(compiled);
+    }
+  }
+
+  const rawSuffixes =
+    rules.suffix_strip_patterns ?? DEFAULT_NORMALIZATION_RULES.suffix_strip_patterns!;
+  const suffixStripPatterns: CompiledSuffixRule[] = [];
+  for (const s of rawSuffixes) {
+    const compiled = safeCompileRegExp(s.pattern, "i");
+    if (compiled) {
+      suffixStripPatterns.push({
+        regex: compiled,
+        ...(typeof s.capture_thinking_tier_group === "number"
+          ? { captureTierGroup: s.capture_thinking_tier_group }
+          : {}),
+      });
+    }
+  }
+
+  const rawVersionRules =
+    rules.version_format_rules ?? DEFAULT_NORMALIZATION_RULES.version_format_rules!;
+  const versionFormatRules: CompiledVersionRule[] = [];
+  for (const vr of rawVersionRules) {
+    const compiled = safeCompileRegExp(vr.pattern, "");
+    if (compiled && typeof vr.replace === "string") {
+      versionFormatRules.push({ regex: compiled, replace: vr.replace });
+    }
+  }
+
+  const fallbackPricing: FallbackPricingConfig =
+    rules.fallback_pricing &&
+    rules.fallback_pricing.default &&
+    Array.isArray(rules.fallback_pricing.rules)
+      ? rules.fallback_pricing
+      : DEFAULT_FALLBACK_PRICING;
+
+  const result: CompiledNormalizationRules = {
+    placeholderPrefixes,
+    enumMappings,
+    prefixStripPatterns,
+    suffixStripPatterns,
+    versionFormatRules,
+    fallbackPricing,
+  };
+  compiledRulesCache.set(rules, result);
+  return result;
+}
+
+function stripVariantAndDateSuffixes(
+  modelId: string,
+  compiled: CompiledNormalizationRules,
+): {
+  stripped: string;
+  thinkingTier?: string;
+} {
+  let normalized = modelId.trim().toLowerCase();
+  let thinkingTier: string | undefined;
+  let prev = "";
+
+  while (normalized !== prev) {
+    prev = normalized;
+    for (const rule of compiled.suffixStripPatterns) {
+      const m = normalized.match(rule.regex);
+      if (m) {
+        if (
+          !thinkingTier &&
+          typeof rule.captureTierGroup === "number" &&
+          m[rule.captureTierGroup]
+        ) {
+          thinkingTier = m[rule.captureTierGroup]!.toLowerCase();
+        }
+        normalized = normalized.replace(rule.regex, "");
+        break;
+      }
+    }
+  }
+
+  return { stripped: normalized, thinkingTier };
+}
+
+function normalizeModelCore(
+  raw: string,
+  rules?: NormalizationRules,
+): NormalizedModelInfo {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === "unknown") {
+    return { canonicalId: "unknown", isPlaceholder: false };
+  }
+
+  const compiled = compileNormalizationRules(rules);
+  const upper = trimmed.toUpperCase();
+  if (compiled.placeholderPrefixes.some((prefix) => upper.startsWith(prefix))) {
+    return { canonicalId: trimmed, isPlaceholder: true };
+  }
+  const enumMapped = compiled.enumMappings.get(upper);
+  if (enumMapped) {
+    return { canonicalId: enumMapped, isPlaceholder: false };
+  }
+
+  // Step 2: Strip resource path prefixes and runtime/version suffixes
+  let withoutPath = trimmed;
+  for (const prefixRegex of compiled.prefixStripPatterns) {
+    withoutPath = withoutPath.replace(prefixRegex, "");
+  }
+  const { stripped, thinkingTier } = stripVariantAndDateSuffixes(withoutPath, compiled);
+
+  // Step 3: Apply version format rules
+  let formatted = stripped;
+  for (const vRule of compiled.versionFormatRules) {
+    formatted = formatted.replace(vRule.regex, vRule.replace);
+  }
+
+  return {
+    canonicalId: formatted || "unknown",
+    ...(thinkingTier ? { thinkingTier } : {}),
+    isPlaceholder: false,
+  };
+}
+
+export function normalizeModelInfo(
+  raw: string,
+  catalog: ModelEntry[] = [],
+  rules?: NormalizationRules,
+): NormalizedModelInfo {
+  const core = normalizeModelCore(raw, rules);
+  if (core.isPlaceholder || core.canonicalId === "unknown" || catalog.length === 0) {
+    return core;
+  }
+  const matched = findModelEntry(core.canonicalId, catalog, rules);
+  if (matched) {
+    return {
+      canonicalId: matched.id,
+      ...(core.thinkingTier ? { thinkingTier: core.thinkingTier } : {}),
+      isPlaceholder: false,
+    };
+  }
+  return core;
+}
+
+export function normalizeModelId(
+  raw: string,
+  catalog: ModelEntry[] = [],
+  rules?: NormalizationRules,
+): string {
+  return normalizeModelInfo(raw, catalog, rules).canonicalId;
+}
+
+export function isZeroTokenUnknownLifecycleEvent(r: {
+  model?: string;
+  input_tokens: number;
+  cache_read_tokens?: number;
+  output_tokens: number;
+}): boolean {
+  const m = (r.model ?? "").trim().toLowerCase();
+  return (
+    (m === "" || m === "unknown") &&
+    r.input_tokens === 0 &&
+    (r.cache_read_tokens ?? 0) === 0 &&
+    r.output_tokens === 0
+  );
+}
+
+function extractGeminiMajorMinor(modelId: string): string | null {
+  const match = modelId.toLowerCase().match(/gemini-(\d+(?:[.-]\d+)?)/);
+  return match ? match[1]!.replace("-", ".") : null;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchExactEntry(candidateLower: string, catalog: ModelEntry[]): ModelEntry | undefined {
+  const exactId = catalog.find(
+    (m) =>
+      m.id.toLowerCase() === candidateLower ||
+      m.api_model_id.toLowerCase() === candidateLower ||
+      Boolean(m.aliases?.some((a) => a.toLowerCase() === candidateLower)),
+  );
+  if (exactId) return exactId;
+
+  return catalog.find(
+    (m) =>
+      m.display_name.toLowerCase() === candidateLower ||
+      (m.codename && m.codename.toLowerCase() === candidateLower),
+  );
+}
+
 export function findModelEntry(
   modelId: string,
   catalog: ModelEntry[],
+  rules?: NormalizationRules,
 ): ModelEntry | undefined {
-  const lower = modelId.toLowerCase();
-  const exact = catalog.find(
-    (m) =>
-      m.id.toLowerCase() === lower ||
-      m.api_model_id.toLowerCase() === lower ||
-      m.display_name.toLowerCase() === lower ||
-      (m.codename && m.codename.toLowerCase() === lower),
-  );
-  return (
-    exact ??
-    catalog.find(
-      (m) =>
-        lower.includes(m.id.toLowerCase()) ||
-        m.id.toLowerCase().includes(lower) ||
-        lower.includes(m.api_model_id.toLowerCase()) ||
-        (m.codename && lower.includes(m.codename.toLowerCase())),
-    )
-  );
+  const lower = modelId.trim().toLowerCase();
+  if (!lower) return undefined;
+
+  // 1. Exact match on id / api_model_id / aliases / display_name / codename
+  const exact = matchExactEntry(lower, catalog);
+  if (exact) return exact;
+
+  // 2. Normalized exact match (enum/path/suffix/dot-version)
+  const core = normalizeModelCore(modelId, rules);
+  if (core.isPlaceholder || core.canonicalId === "unknown") {
+    return undefined;
+  }
+  const normalizedLower = core.canonicalId.toLowerCase();
+  if (normalizedLower !== lower) {
+    const normalizedExact = matchExactEntry(normalizedLower, catalog);
+    if (normalizedExact) return normalizedExact;
+  }
+
+  // 3. Prefix match on id / api_model_id / aliases (prefer longest match, avoid flash-lite mismatch)
+  const isLiteVariant =
+    normalizedLower.includes("-lite") || normalizedLower.endsWith("lite");
+  const prefixCandidates = catalog
+    .map((m) => {
+      const mId = m.id.toLowerCase();
+      const mApiId = m.api_model_id.toLowerCase();
+      const aliases = (m.aliases ?? []).map((a) => a.toLowerCase());
+      if (
+        isLiteVariant &&
+        !mId.includes("lite") &&
+        !mApiId.includes("lite") &&
+        !aliases.some((a) => a.includes("lite"))
+      ) {
+        return null;
+      }
+      const matchedLengths = [mId, mApiId, ...aliases]
+        .filter((cand) => cand.length > 0 && normalizedLower.startsWith(`${cand}-`))
+        .map((cand) => cand.length);
+      if (matchedLengths.length === 0) return null;
+      return { entry: m, maxMatchLen: Math.max(...matchedLengths) };
+    })
+    .filter((x): x is { entry: ModelEntry; maxMatchLen: number } => x !== null)
+    .sort((a, b) => b.maxMatchLen - a.maxMatchLen || b.entry.id.length - a.entry.id.length);
+  if (prefixCandidates.length > 0) return prefixCandidates[0]!.entry;
+
+  // 4. Restricted codename match: only non-generic codenames without version conflict
+  const inputVersion = extractGeminiMajorMinor(normalizedLower);
+  return catalog.find((m) => {
+    if (!m.codename) return false;
+    const codeLower = m.codename.toLowerCase();
+    if (GENERIC_CODENAMES.has(codeLower)) return false;
+
+    const entryVersion = extractGeminiMajorMinor(m.api_model_id || m.id);
+    if (inputVersion && entryVersion && inputVersion !== entryVersion) {
+      return false;
+    }
+
+    const boundaryRegex = new RegExp(
+      `(?:^|[-_\\s.])${escapeRegExp(codeLower)}(?:$|[-_\\s.])`,
+    );
+    return boundaryRegex.test(normalizedLower);
+  });
 }
 
 export function findModelPricing(
   modelId: string,
   catalog: ModelEntry[],
+  rules?: NormalizationRules,
 ): { input: number; cachedInput: number; output: number; tier: string } {
-  const partial = findModelEntry(modelId, catalog);
+  const core = normalizeModelCore(modelId, rules);
+  if (core.isPlaceholder) {
+    return { input: 0, cachedInput: 0, output: 0, tier: "unknown" };
+  }
+
+  const partial = findModelEntry(core.canonicalId, catalog, rules);
 
   if (partial?.pricing) {
     const input = partial.pricing.input_per_1m_usd;
@@ -113,21 +495,43 @@ export function findModelPricing(
       tier: partial.quota_profile?.shared_bucket_cost_tier ?? "medium",
     };
   }
+
+  const compiled = compileNormalizationRules(rules);
   const lower = modelId.toLowerCase();
-  if (lower.includes("flash-lite") || lower.includes("lite")) {
-    return { input: 0.1, cachedInput: 0.025, output: 0.4, tier: "low" };
+  const canonicalLower = core.canonicalId.toLowerCase();
+
+  for (const rule of compiled.fallbackPricing.rules) {
+    if (
+      rule.match_any.some((kw) => {
+        const k = kw.toLowerCase();
+        return lower.includes(k) || canonicalLower.includes(k);
+      })
+    ) {
+      const input = rule.input_per_1m_usd;
+      const cachedInput =
+        typeof rule.cached_input_per_1m_usd === "number"
+          ? rule.cached_input_per_1m_usd
+          : input * (rule.cached_ratio ?? 0.25);
+      return {
+        input,
+        cachedInput,
+        output: rule.output_per_1m_usd,
+        tier: rule.tier,
+      };
+    }
   }
-  if (lower.includes("flash") || lower.includes("hydrogen")) {
-    return { input: 0.3, cachedInput: 0.075, output: 2.5, tier: "low" };
-  }
-  if (lower.includes("neon") || lower.includes("pro") || lower.includes("carbon")) {
-    return { input: 2.0, cachedInput: 0.5, output: 12.0, tier: "high" };
-  }
+
+  const def = compiled.fallbackPricing.default;
+  const defInput = def.input_per_1m_usd;
+  const defCached =
+    typeof def.cached_input_per_1m_usd === "number"
+      ? def.cached_input_per_1m_usd
+      : defInput * (def.cached_ratio ?? 0.25);
   return {
-    input: DEFAULT_PRICING.input_per_1m_usd,
-    cachedInput: DEFAULT_PRICING.input_per_1m_usd * 0.25,
-    output: DEFAULT_PRICING.output_per_1m_usd,
-    tier: "medium",
+    input: defInput,
+    cachedInput: defCached,
+    output: def.output_per_1m_usd,
+    tier: def.tier ?? "medium",
   };
 }
 
@@ -139,6 +543,7 @@ export function estimateTokenCosts(
     outputTokens: number;
   },
   catalog: ModelEntry[],
+  rules?: NormalizationRules,
 ): {
   pricing: { input: number; cachedInput: number; output: number; tier: string };
   inputUsd: number;
@@ -146,7 +551,7 @@ export function estimateTokenCosts(
   outputUsd: number;
   totalUsd: number;
 } {
-  const pricing = findModelPricing(params.model, catalog);
+  const pricing = findModelPricing(params.model, catalog, rules);
   const inputUsd =
     (params.uncachedInputTokens / 1_000_000) * pricing.input +
     (params.cacheReadTokens / 1_000_000) * pricing.cachedInput;
@@ -170,6 +575,7 @@ export function analyzeTokenWindow(
     window: UsageWindow;
     product?: string;
     models?: ModelEntry[];
+    normalizationRules?: NormalizationRules;
     nowMs?: number;
     scope?: "global" | "project";
     projectHash?: string;
@@ -258,7 +664,8 @@ export function analyzeTokenWindow(
         : "default-session";
     sessions.add(sessionKey);
 
-    const matchedEntry = findModelEntry(r.model, catalog);
+    const rules = options.normalizationRules;
+    const matchedEntry = findModelEntry(r.model, catalog, rules);
     const kvMinTokens = matchedEntry?.specs?.implicit_cache_min_tokens ?? 4096;
     if (
       kvMinTokens > 0 &&
@@ -288,17 +695,20 @@ export function analyzeTokenWindow(
           : Math.max(peakCtxPct, r.context_used_pct);
     }
 
-    const agg = modelMap.get(r.model) ?? {
-      requests: 0,
-      uncachedInput: 0,
-      cacheRead: 0,
-      output: 0,
-    };
-    agg.requests += 1;
-    agg.uncachedInput += uncached;
-    agg.cacheRead += cacheRead;
-    agg.output += r.output_tokens;
-    modelMap.set(r.model, agg);
+    if (!isZeroTokenUnknownLifecycleEvent(r)) {
+      const canonicalModel = normalizeModelId(r.model, catalog, rules);
+      const agg = modelMap.get(canonicalModel) ?? {
+        requests: 0,
+        uncachedInput: 0,
+        cacheRead: 0,
+        output: 0,
+      };
+      agg.requests += 1;
+      agg.uncachedInput += uncached;
+      agg.cacheRead += cacheRead;
+      agg.output += r.output_tokens;
+      modelMap.set(canonicalModel, agg);
+    }
   }
 
   let totalInputUsd = 0;
@@ -320,6 +730,7 @@ export function analyzeTokenWindow(
         outputTokens: agg.output,
       },
       catalog,
+      options.normalizationRules,
     );
     totalInputUsd += inUsd;
     totalCacheSavingsUsd += cacheSavingsUsd;

@@ -11,6 +11,10 @@ import {
   hashProjectPath,
   sanitizeUsagePayload,
 } from "../privacy.js";
+import {
+  type CliLogAuthEvent,
+  resolveAuthModeFromCliLogs,
+} from "./cli-log.js";
 import type { AuthMode } from "../types.js";
 
 /**
@@ -468,6 +472,8 @@ export interface CollectTranscriptUsageOptions {
   sinceMs?: number;
   nowMs?: number;
   authMode?: AuthMode;
+  cliLogEvents?: CliLogAuthEvent[];
+  hasMixedAuth?: boolean;
 }
 
 export interface TranscriptUsageCollection {
@@ -511,6 +517,25 @@ function resolveOptionalPath(
  * (e.g. PLANNER_RESPONSE events) and attributes each session to its hashed workspace via history.jsonl.
  * Unattributed derived/subagent sessions receive `project_hash: null` and are counted in `unattributed_session_count`.
  */
+export function isPlaceholderOrUnknownModel(raw: unknown): boolean {
+  if (typeof raw !== "string") return true;
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  const upper = trimmed.toUpperCase();
+  return upper === "UNKNOWN" || upper.startsWith("MODEL_PLACEHOLDER_");
+}
+
+export function extractTranscriptExplicitModel(
+  parsed: Record<string, unknown>,
+  usageObj: Record<string, unknown>,
+): string | null {
+  const raw = parsed.model ?? usageObj.model;
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === "unknown") return null;
+  return trimmed;
+}
+
 export async function collectTranscriptUsageRecords(
   options?: CollectTranscriptUsageOptions,
 ): Promise<TranscriptUsageCollection> {
@@ -564,6 +589,9 @@ export async function collectTranscriptUsageRecords(
     const projectHash = projectIndex.get(sessionId) ?? null;
     let sessionHadRecord = false;
 
+    const parsedEvents: Record<string, unknown>[] = [];
+    const modelFreq = new Map<string, number>();
+
     for (const line of rawText.split("\n")) {
       const trimmed = line.trim();
       if (!trimmed) {
@@ -575,6 +603,49 @@ export async function collectTranscriptUsageRecords(
       } catch {
         continue;
       }
+      parsedEvents.push(parsed);
+
+      const uObj =
+        parsed.usage && typeof parsed.usage === "object" && !Array.isArray(parsed.usage)
+          ? (parsed.usage as Record<string, unknown>)
+          : {};
+      const typeUpper = typeof parsed.type === "string" ? parsed.type.toUpperCase() : "";
+      const explicitModel = extractTranscriptExplicitModel(parsed, uObj);
+      if (
+        typeUpper !== "CHECKPOINT" &&
+        explicitModel !== null &&
+        !isPlaceholderOrUnknownModel(explicitModel)
+      ) {
+        modelFreq.set(explicitModel, (modelFreq.get(explicitModel) ?? 0) + 1);
+      }
+    }
+
+    let dominantModel: string | null = null;
+    let dominantCount = 0;
+    for (const [m, count] of modelFreq.entries()) {
+      if (count > dominantCount) {
+        dominantCount = count;
+        dominantModel = m;
+      }
+    }
+
+    let lastSeenModel: string | null = null;
+
+    for (const parsed of parsedEvents) {
+      const usageObj =
+        parsed.usage && typeof parsed.usage === "object" && !Array.isArray(parsed.usage)
+          ? (parsed.usage as Record<string, unknown>)
+          : {};
+      const typeStr = typeof parsed.type === "string" ? parsed.type.toUpperCase() : "";
+      const explicitModel = extractTranscriptExplicitModel(parsed, usageObj);
+
+      if (
+        typeStr !== "CHECKPOINT" &&
+        explicitModel !== null &&
+        !isPlaceholderOrUnknownModel(explicitModel)
+      ) {
+        lastSeenModel = explicitModel;
+      }
 
       const tsMs = extractStructuralTimestampMs(parsed);
       if (tsMs === null || tsMs > nowMs + 60_000) {
@@ -583,12 +654,6 @@ export async function collectTranscriptUsageRecords(
       if (sinceMs !== undefined && tsMs < sinceMs) {
         continue;
       }
-
-      const typeStr = typeof parsed.type === "string" ? parsed.type.toUpperCase() : "";
-      const usageObj =
-        parsed.usage && typeof parsed.usage === "object" && !Array.isArray(parsed.usage)
-          ? (parsed.usage as Record<string, unknown>)
-          : {};
 
       const rawInput = firstNonNegInt(
         parsed.input_tokens,
@@ -618,13 +683,27 @@ export async function collectTranscriptUsageRecords(
         continue;
       }
 
+      const attributedModel =
+        typeStr === "CHECKPOINT" || !explicitModel
+          ? (lastSeenModel ?? dominantModel ?? "unknown")
+          : explicitModel;
+
+      const resolvedAuthMode =
+        (options?.cliLogEvents && options.cliLogEvents.length > 0) ||
+        options?.hasMixedAuth
+          ? resolveAuthModeFromCliLogs(options?.cliLogEvents ?? [], tsMs, {
+              fallbackAuthMode: options?.authMode ?? "unknown",
+              hasMixedAuth: options?.hasMixedAuth,
+            })
+          : (options?.authMode ?? "unknown");
+
       const record = sanitizeUsagePayload(
         {
           ts: new Date(tsMs).toISOString(),
           provider: "antigravity",
           product: "agy",
           session_id: sessionId,
-          model: parsed.model ?? usageObj.model ?? "unknown",
+          model: attributedModel,
           input_tokens: rawInput,
           cache_read_tokens: rawCacheRead,
           output_tokens: rawOutput,
@@ -632,7 +711,7 @@ export async function collectTranscriptUsageRecords(
           tool_calls: 0,
           turn_index: typeof parsed.step_index === "number" ? parsed.step_index : 0,
           project_hash: projectHash,
-          auth_mode: options?.authMode ?? "unknown",
+          auth_mode: resolvedAuthMode,
         },
         salt,
       );

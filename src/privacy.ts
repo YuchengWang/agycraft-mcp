@@ -25,6 +25,7 @@ export interface UsageRecord {
   error_code: string | null;
   project_hash?: string | null;
   auth_mode?: AuthMode;
+  data_quality?: "exact" | "estimated_from_cli_log";
 }
 
 export const USAGE_RECORD_WHITELIST_KEYS = [
@@ -44,6 +45,7 @@ export const USAGE_RECORD_WHITELIST_KEYS = [
   "error_code",
   "project_hash",
   "auth_mode",
+  "data_quality",
 ] as const;
 
 const ALLOWED_PROVIDERS = new Set(["google", "antigravity", "other"]);
@@ -132,7 +134,7 @@ export function sanitizeModelName(raw: unknown): string {
   if (typeof raw !== "string") {
     return "unknown";
   }
-  const trimmed = raw.trim();
+  const trimmed = raw.trim().replace(/@\d{8}$/, "");
   // Reject anything that looks like a file path, email, or prompt text
   if (
     trimmed.includes("/") ||
@@ -273,5 +275,9 @@ export function sanitizeUsagePayload(
     error_code: sanitizeErrorCode(raw.error_code ?? raw.status_code ?? null),
     project_hash: projectHash,
     auth_mode: sanitizeAuthMode(raw.auth_mode),
+    data_quality:
+      raw.data_quality === "estimated_from_cli_log"
+        ? "estimated_from_cli_log"
+        : "exact",
   };
 }

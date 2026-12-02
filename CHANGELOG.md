@@ -5,6 +5,28 @@ All notable changes to `agycraft-mcp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-02
+
+### Added
+
+- **Dynamic `ChannelRegistry` (`channels.json`) & 4-Channel Auth Isolation**: Added data-driven `ChannelRegistry` (compatible with both `channels` and `auth_channels` schemas in `channels.json`) enabling zero-code channel extensions, `doctor --auth-mode <channel>` targeted isolation checks, per-channel `channel_reports` in `get_saving_recommendations`, and strict 4-channel `diagnose_error` attribution (`google_oauth`, `gcp_vertex_adc`, `gemini_api_key`, `vertex_express_key`).
+- **`doctor --cost` & Readonly Cost Diagnostics**: Added `agycraft-mcp doctor --cost [--window 5h|24h|7d|30d|all] [--json]` and `doctor --json` `cost_summary` / `deprecated_model_in_use` checks with strict `auth_mode` isolation (`Shadow Cost` for `google_oauth` vs `Estimated GCP / API Spend` for `gcp_adc` vs `Unattributed Est.`) and zero `session_hash`, `project_hash`, or absolute path exposure.
+- **Canonical Model Registry & `provider: "anthropic"`**: Added Anthropic Claude models (`claude-sonnet-5-5`, `claude-sonnet-4-5`, `claude-opus-4-6`, `claude-haiku-4-5`) to `snapshots/models.json` and `lookup_model_guide`, plus `AGYCRAFT_READONLY=1` zero-write mode.
+
+### Fixed
+
+- **`CHECKPOINT` & `MODEL_TIER_FLASH_LITE` Attribution**: Resolved `unknown` model attribution gaps for AGY `CHECKPOINT` transcript events and background `MODEL_TIER_FLASH_LITE` CLI logs (`gemini-3.5-flash-lite`), achieving `0` `unknown` in live `analyze_token_usage` and `cli-log` attribution.
+- **Deprecation Filtering & Alias Resolution**: Filtered deprecated `gemini-3.8-flash` from `lookup_model_guide({ task: "planning" })` while resolving both `gemini-3-8-flash` and `gemini-3.8-flash` with `deprecation_warnings` pointing to `gemini-4-hydrogen`.
+
+## [0.2.0] - 2026-12-02
+
+### Added
+
+- **`preflight` Cloud Guard & Node 20+ Support**: Added `agycraft-mcp preflight [--json]` and relaxed `engines.node` to `>=20.0.0`.
+- **Incremental `rollups/` (`v2`), Project Scope & Mixed-Auth Isolation**: Added `scope: "global" | "project"` with salted `project_hash`, `auth_context` / `auth_mode` isolation, and shadow cost estimation.
+- **Single-Call `behavior_summary` & `executive_summary`**: Upgraded `get_saving_recommendations` with gentle phase-milestone compaction advice (`>=85%` KV cache hit rate) and Python/data `.geminiignore` exclusions.
+- **4 GCP / Vertex AI `diagnose_error` Rules**: Added `gcp-vertex-api-disabled`, `gcp-adc-expired`, `gcp-vertex-iam-or-location`, and `gcp-vpc-sc-blocked` with BigQuery/GCS anti-false-positive protection.
+
 ## [0.1.0] - 2026-11-26
 
 ### Added

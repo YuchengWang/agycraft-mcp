@@ -1,4 +1,10 @@
-import { runDoctor, formatDoctorReport } from "./cli/doctor.js";
+import {
+  formatDoctorCostReport,
+  formatDoctorReport,
+  runDoctor,
+  runDoctorCost,
+} from "./cli/doctor.js";
+import type { CostSummaryWindow } from "./storage/rollups.js";
 import { runPreflight, formatPreflightReport } from "./cli/preflight.js";
 import { buildSetupInstructions } from "./cli/setup.js";
 import { clearLocalData } from "./cli/clear-local-data.js";
@@ -39,7 +45,8 @@ function printHelp(): void {
       "",
       "Usage:",
       "  agycraft-mcp                   Start Stdio MCP Server (default)",
-      "  agycraft-mcp doctor [--json]   Run offline preflight & hygiene check (zero secret values read)",
+      "  agycraft-mcp doctor [--cost] [--window 5h|24h|7d] [--json]",
+      "                                 Run offline preflight & hygiene check or readonly cost breakdown",
       "  agycraft-mcp preflight [--json] Check live ModelCraft status.json (exits 1 if degraded/429/503)",
       "  agycraft-mcp setup             Print non-destructive, opt-in AGY / Gemini CLI setup snippets",
       "  agycraft-mcp record            Read hook JSON from stdin and append strictly whitelisted numeric metrics",
@@ -62,7 +69,34 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
   switch (cmd) {
     case "doctor": {
       const asJson = argv.includes("--json");
-      const report = await runDoctor();
+      const withCost = argv.includes("--cost");
+      if (withCost) {
+        let windowArg: CostSummaryWindow = "24h";
+        const winIdx = argv.indexOf("--window");
+        if (winIdx !== -1) {
+          const val = argv[winIdx + 1];
+          if (val !== "5h" && val !== "24h" && val !== "7d") {
+            console.error(`Invalid --window value "${val ?? ""}". Expected: 5h, 24h, or 7d.`);
+            process.exitCode = 1;
+            return;
+          }
+          windowArg = val;
+        }
+        const costReport = await runDoctorCost({ window: windowArg });
+        if (asJson) {
+          console.log(JSON.stringify(costReport, null, 2));
+        } else {
+          console.log(formatDoctorCostReport(costReport));
+        }
+        return;
+      }
+
+      let authModeArg: string | undefined;
+      const authIdx = argv.indexOf("--auth-mode");
+      if (authIdx !== -1 && argv[authIdx + 1]) {
+        authModeArg = argv[authIdx + 1];
+      }
+      const report = await runDoctor(authModeArg ? { authMode: authModeArg } : undefined);
       if (asJson) {
         console.log(JSON.stringify(report, null, 2));
       } else {

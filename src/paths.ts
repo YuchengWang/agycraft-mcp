@@ -1,5 +1,27 @@
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+
+let cachedPkgVersion: string | null = null;
+
+export function getPackageVersion(): string {
+  if (cachedPkgVersion) {
+    return cachedPkgVersion;
+  }
+  try {
+    const pkgPath = new URL("../package.json", import.meta.url);
+    const raw = readFileSync(pkgPath, "utf8");
+    const parsed = JSON.parse(raw) as { version?: unknown };
+    if (typeof parsed.version === "string" && parsed.version.trim().length > 0) {
+      cachedPkgVersion = parsed.version.trim();
+      return cachedPkgVersion;
+    }
+  } catch {
+    // Fallback to static package version if package.json cannot be read
+  }
+  cachedPkgVersion = "0.2.1";
+  return cachedPkgVersion;
+}
 
 export function getConfigDir(): string {
   const override = process.env.AGYCRAFT_CONFIG_DIR;
@@ -75,6 +97,23 @@ export function getAgyHistoryPath(): string | null {
     return null;
   }
   return join(homedir(), ".gemini", "antigravity-cli", "history.jsonl");
+}
+
+export function getAgyCliLogDir(): string | null {
+  const override = process.env.AGYCRAFT_CLI_LOG_DIR;
+  if (override && override.trim().length > 0) {
+    const trimmed = override.trim();
+    if (isBrainScanDisabledValue(trimmed)) {
+      return null;
+    }
+    return resolve(trimmed);
+  }
+  const configOverride = process.env.AGYCRAFT_CONFIG_DIR;
+  if (configOverride && configOverride.trim().length > 0) {
+    // Sandbox isolation: skip scanning global AGY log dir unless AGYCRAFT_CLI_LOG_DIR is explicitly set
+    return null;
+  }
+  return join(homedir(), ".gemini", "antigravity-cli", "log");
 }
 
 export function getSnapshotsDir(): string {

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SnapshotClient } from "../src/remote/snapshot-client.js";
@@ -92,5 +92,127 @@ describe("SnapshotClient", () => {
     const res = await client.get("diagnosis");
     expect(res.source).toBe("bundled_fallback");
     expect(res.data.entries.length).toBeGreaterThanOrEqual(5);
+  });
+
+  it("bypasses stale pkg_version cache without sending old ETag and prefers bundled fallback when offline", async () => {
+    // 1. Prime cache under older pkgVersion "0.2.0"
+    const oldBundled = await readFile(
+      join(process.cwd(), "snapshots", "status.json"),
+      "utf8",
+    );
+    const oldPayload = {
+      ...(JSON.parse(oldBundled) as Record<string, unknown>),
+      generated_at: "2026-01-01T00:00:00.000Z",
+    };
+    await writeFile(join(cacheDir, "status.json"), JSON.stringify(oldPayload), "utf8");
+    await writeFile(
+      join(cacheDir, "status.meta.json"),
+      JSON.stringify({
+        etag: '"old-etag-020"',
+        fetched_at_ms: Date.now(),
+        pkg_version: "0.2.0",
+      }),
+      "utf8",
+    );
+
+    // 2. Upgraded client ("0.2.1") in offline mode must ignore old-version cache & use bundled fallback
+    const offlineClient = new SnapshotClient({
+      cacheDir,
+      offlineOnly: true,
+      pkgVersion: "0.2.1",
+    });
+    const offlineRes = await offlineClient.get("status");
+    expect(offlineRes.source).toBe("bundled_fallback");
+    expect(offlineRes.data.generated_at).not.toBe("2026-01-01T00:00:00.000Z");
+
+    // 3. Online upgraded client must bypass TTL and NOT send old ETag or any telemetry headers/params
+    const seenRequests: Array<{ url: string; headers: Headers }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      seenRequests.push({
+        url: String(input),
+        headers: new Headers(init?.headers),
+      });
+      return new Response(
+        JSON.stringify({
+          ...(JSON.parse(oldBundled) as Record<string, unknown>),
+          generated_at: "2026-12-02T00:00:00.000Z",
+        }),
+        { status: 200, headers: { etag: '"new-etag-021"' } },
+      );
+    };
+
+    const onlineClient = new SnapshotClient({
+      cacheDir,
+      fetchFn: mockFetch,
+      pkgVersion: "0.2.1",
+    });
+    const onlineRes = await onlineClient.get("status");
+    expect(onlineRes.source).toBe("remote");
+    expect(seenRequests).toHaveLength(1);
+    expect(seenRequests[0]!.url).not.toContain("pkg_version");
+    expect(seenRequests[0]!.headers.get("if-none-match")).toBeNull();
+    expect([...seenRequests[0]!.headers.keys()]).toEqual(["accept"]);
+  });
+
+  it("performs anti-regression merge on remote models.json when anthropic or historical entries are missing", async () => {
+    const partialRemoteModels = {
+      schema_version: "1.0.0",
+      generated_at: "2026-12-02T04:00:00.000Z",
+      providers: [{ id: "google", name: "Google Gemini" }],
+      models: [
+        {
+          id: "gemini-4-hydrogen",
+          provider: "google",
+          api_model_id: "gemini-4-hydrogen",
+          display_name: "Gemini 4 Hydrogen (Remote Updated)",
+          family: "Gemini 4",
+          lifecycle: "active",
+          summary: "Remote updated summary",
+          specs: {
+            context_window_tokens: 1048576,
+            max_output_tokens: 65536,
+            supports_thinking: true,
+            thinking_levels: ["low", "medium", "high"],
+            implicit_cache_min_tokens: 4096,
+            speed_tier: "fast",
+            reasoning_tier: "high",
+            modalities_in: ["text"],
+            modalities_out: ["text"],
+          },
+          pricing: {
+            input_per_1m_usd: 0.4,
+            output_per_1m_usd: 2.8,
+            thinking_billed_as_output: true,
+          },
+          quota_profile: { shared_bucket_cost_tier: "low" },
+          best_for: [],
+          not_recommended_for: [],
+          official_source_urls: [],
+        },
+      ],
+      orchestrator_recipes: [],
+    };
+
+    const mockFetch: typeof fetch = async () =>
+      new Response(JSON.stringify(partialRemoteModels), {
+        status: 200,
+        headers: { etag: '"models-partial"' },
+      });
+
+    const client = new SnapshotClient({
+      cacheDir,
+      fetchFn: mockFetch,
+      pkgVersion: "0.2.1",
+    });
+
+    const res = await client.get("models");
+    expect(res.source).toBe("remote");
+    // Remote entry takes precedence
+    const hydrogen = res.data.models.find((m) => m.id === "gemini-4-hydrogen");
+    expect(hydrogen?.pricing.input_per_1m_usd).toBe(0.4);
+    // Bundled anthropic & historical models are backfilled
+    expect(res.data.models.some((m) => m.provider === "anthropic")).toBe(true);
+    expect(res.data.providers.some((p) => (typeof p === "string" ? p : p.id) === "anthropic")).toBe(true);
+    expect(res.data.normalization_rules?.enum_mappings).toBeDefined();
   });
 });

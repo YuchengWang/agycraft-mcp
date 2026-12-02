@@ -682,4 +682,47 @@ describe("MCP Server (5 tools end-to-end)", () => {
       await rm(isoDir, { recursive: true, force: true });
     }
   });
+
+  it("excludes deprecated gemini-3.8-flash from lookup_model_guide task recommendations while keeping explicit lookup", async () => {
+    const taskRes = await client.callTool({
+      name: "lookup_model_guide",
+      arguments: { task: "fast batch", provider: "all" },
+    });
+    const taskJson = JSON.parse((taskRes.content as Array<{ text: string }>)[0]!.text);
+    const recommended = taskJson.models as Array<{ id: string; lifecycle: string }>;
+    expect(recommended.length).toBeGreaterThan(0);
+    expect(recommended.every((m) => m.lifecycle !== "deprecated" && m.lifecycle !== "removed")).toBe(true);
+    expect(recommended.some((m) => m.id === "gemini-3.8-flash")).toBe(false);
+
+    const explicitRes = await client.callTool({
+      name: "lookup_model_guide",
+      arguments: { model_id: "gemini-3.8-flash", include_history: true },
+    });
+    const explicitJson = JSON.parse((explicitRes.content as Array<{ text: string }>)[0]!.text);
+    expect((explicitJson.models as Array<{ id: string }>).some((m) => m.id === "gemini-3.8-flash")).toBe(true);
+    expect(explicitJson.deprecation_warnings).toHaveLength(1);
+    expect(explicitJson.deprecation_warnings[0]).toMatchObject({
+      model: "gemini-3.8-flash",
+      lifecycle: "deprecated",
+      replacement_model_id: "gemini-4-hydrogen",
+    });
+
+    // Supports provider='anthropic' and alias lookup
+    const anthropicRes = await client.callTool({
+      name: "lookup_model_guide",
+      arguments: { provider: "anthropic" },
+    });
+    const anthropicJson = JSON.parse((anthropicRes.content as Array<{ text: string }>)[0]!.text);
+    const anthropicModels = anthropicJson.models as Array<{ id: string; provider: string }>;
+    expect(anthropicModels.length).toBeGreaterThanOrEqual(4);
+    expect(anthropicModels.every((m) => m.provider === "anthropic")).toBe(true);
+    expect(anthropicModels.some((m) => m.id === "claude-sonnet-4-5")).toBe(true);
+
+    const aliasRes = await client.callTool({
+      name: "lookup_model_guide",
+      arguments: { model_id: "MODEL_TIER_FLASH_LITE" },
+    });
+    const aliasJson = JSON.parse((aliasRes.content as Array<{ text: string }>)[0]!.text);
+    expect((aliasJson.models as Array<{ id: string }>).some((m) => m.id === "gemini-3.5-flash-lite")).toBe(true);
+  });
 });

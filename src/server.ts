@@ -10,6 +10,8 @@ import {
   type UsageRecord,
 } from "./collectors/agy-hook.js";
 import { detectAuthContext } from "./collectors/auth-detector.js";
+import { ChannelRegistry } from "./collectors/channel-registry.js";
+import { collectCliLogSignals } from "./collectors/cli-log.js";
 import { readGeminiOtelRecords } from "./collectors/gemini-otel.js";
 import {
   analyzeTranscriptStructure,
@@ -31,6 +33,7 @@ export interface ServerDependencies {
   geminiOtelPath?: string;
   brainDir?: string;
   historyPath?: string | null;
+  cliLogDir?: string | null;
   saltPath?: string;
   rollupsDir?: string;
   readonly?: boolean;
@@ -69,10 +72,17 @@ function filterRecordsByScopeAndAuth(
   scope: "global" | "project",
   projectHash: string | undefined,
   authMode: AuthMode | "all",
+  registry?: ChannelRegistry,
 ): UsageRecord[] {
   return records.filter((r) => {
-    if (authMode !== "all" && (r.auth_mode ?? "unknown") !== authMode) {
-      return false;
+    if (authMode !== "all") {
+      const recMode = r.auth_mode ?? "unknown";
+      const matched = registry
+        ? registry.matchesChannel(recMode, authMode)
+        : recMode === authMode;
+      if (!matched) {
+        return false;
+      }
     }
     if (scope === "project") {
       return Boolean(projectHash) && r.project_hash === projectHash;
@@ -98,6 +108,7 @@ async function loadMergedUsageRecords(
   options: {
     product: "agy" | "gemini-cli" | "all";
     activeAuthMode: AuthMode;
+    hasMixedAuth?: boolean;
     sinceMs?: number;
     nowMs?: number;
   },
@@ -118,8 +129,24 @@ async function loadMergedUsageRecords(
     return { records: [...otelRecords, ...nonAgyHooks] };
   }
 
+  const effectiveCliLogDir =
+    deps.cliLogDir !== undefined
+      ? deps.cliLogDir
+      : deps.brainDir !== undefined && !process.env.AGYCRAFT_CLI_LOG_DIR
+        ? null
+        : undefined;
+
   let transcriptRecords: UsageRecord[] = [];
+  let cliBackgroundRecords: UsageRecord[] = [];
   if (!agyHasTokens) {
+    const cliLogs = await collectCliLogSignals({
+      cliLogDir: effectiveCliLogDir,
+      sinceMs: options.sinceMs,
+      nowMs: options.nowMs,
+      salt,
+      fallbackAuthMode: options.activeAuthMode,
+      hasMixedAuth: options.hasMixedAuth,
+    });
     const collected = await collectTranscriptUsageRecords({
       brainDir: deps.brainDir,
       historyPath: deps.historyPath,
@@ -127,19 +154,23 @@ async function loadMergedUsageRecords(
       sinceMs: options.sinceMs,
       nowMs: options.nowMs,
       authMode: options.activeAuthMode,
+      cliLogEvents: cliLogs.authEvents,
+      hasMixedAuth: options.hasMixedAuth,
     });
     transcriptRecords = collected.records;
+    cliBackgroundRecords = cliLogs.backgroundRecords;
   }
 
+  const combinedAgy = [...transcriptRecords, ...cliBackgroundRecords];
   const agySide = agyHasTokens
     ? agyOnlyHooks
-    : transcriptRecords.length > 0
-      ? transcriptRecords
+    : combinedAgy.length > 0
+      ? combinedAgy
       : agyOnlyHooks;
 
   const usedTranscriptOnly =
     !agyHasTokens &&
-    transcriptRecords.length > 0 &&
+    combinedAgy.length > 0 &&
     (options.product === "agy" || otelRecords.length === 0);
 
   if (options.product === "agy") {
@@ -174,7 +205,7 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
 
   const server = new McpServer({
     name: "agycraft-mcp",
-    version: "0.2.0",
+    version: "0.2.1",
   });
 
   // 1. analyze_token_usage
@@ -206,15 +237,20 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
           "Workspace directory for project-scoped filtering (defaults to process.cwd() when scope='project'; hashed locally and never returned).",
         ),
       auth_mode: z
-        .enum(["all", "google_oauth", "gcp_adc", "api_key", "unknown"])
-        .default("all"),
+        .string()
+        .default("all")
+        .describe("Optional auth channel filter ('all', 'google_oauth', 'gcp_vertex_adc', 'gcp_adc', 'gemini_api_key', 'vertex_express_key', 'unknown', or any registered channel_id)."),
     },
     async ({ window, granularity, timezone, max_buckets, product, scope, workspace_dir, auth_mode }) => {
-      const [modelsSnap, authContext, projectHash] = await Promise.all([
+      const [modelsSnap, channelsSnap, projectHash] = await Promise.all([
         client.get("models"),
-        deps.authContext ? Promise.resolve(deps.authContext) : detectAuthContext(),
+        client.get("channels"),
         resolveScopeProjectHash(scope, workspace_dir, deps),
       ]);
+      const registry = ChannelRegistry.fromSnapshot(channelsSnap.data);
+      const authContext = deps.authContext
+        ? deps.authContext
+        : await detectAuthContext({ cliLogDir: deps.cliLogDir, registry });
 
       if (granularity !== "summary") {
         const salt = await resolveSaltForServer(deps);
@@ -227,6 +263,7 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
           saltPath: deps.saltPath,
           salt,
           models: modelsSnap.data.models,
+          normalizationRules: modelsSnap.data.normalization_rules,
           window,
           granularity,
           product,
@@ -237,6 +274,8 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
           maxBuckets: max_buckets,
           readonly: deps.readonly,
           transcriptAuthMode: authContext.active_auth_mode,
+          cliLogDir: deps.cliLogDir,
+          hasMixedAuth: authContext.has_mixed_auth,
         });
 
         const tot = rollupRes.summary_totals;
@@ -296,12 +335,14 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
       const merged = await loadMergedUsageRecords(deps, {
         product,
         activeAuthMode: authContext.active_auth_mode,
+        hasMixedAuth: authContext.has_mixed_auth,
       });
 
       const analysis = analyzeTokenWindow(merged.records, {
         window,
         product,
         models: modelsSnap.data.models,
+        normalizationRules: modelsSnap.data.normalization_rules,
         scope,
         projectHash,
         authMode: auth_mode,
@@ -383,12 +424,16 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
         .string()
         .optional()
         .describe("IANA timezone for peak_hours bucketing (default: UTC)."),
+      auth_mode: z
+        .string()
+        .default("auto")
+        .describe("Optional auth channel filter ('auto', 'all', 'google_oauth', 'gcp_vertex_adc', 'gcp_adc', 'gemini_api_key', 'vertex_express_key', or any registered channel_id)."),
     },
-    async ({ window, scope, transcript_path, loopThreshold, workspace_dir, timezone }) => {
-      const [modelsSnap, authContext, projectHash, transcriptMeta, hasGeminiIgnore] =
+    async ({ window, scope, transcript_path, loopThreshold, workspace_dir, timezone, auth_mode }) => {
+      const [modelsSnap, channelsSnap, projectHash, transcriptMeta, hasGeminiIgnore] =
         await Promise.all([
           client.get("models"),
-          deps.authContext ? Promise.resolve(deps.authContext) : detectAuthContext(),
+          client.get("channels"),
           resolveScopeProjectHash(scope, workspace_dir, deps),
           transcript_path
             ? analyzeTranscriptStructure(transcript_path, loopThreshold)
@@ -399,10 +444,15 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
                 .catch(() => false)
             : Promise.resolve(undefined),
         ]);
+      const registry = ChannelRegistry.fromSnapshot(channelsSnap.data);
+      const authContext = deps.authContext
+        ? deps.authContext
+        : await detectAuthContext({ cliLogDir: deps.cliLogDir, registry });
 
       const merged = await loadMergedUsageRecords(deps, {
         product: "all",
         activeAuthMode: authContext.active_auth_mode,
+        hasMixedAuth: authContext.has_mixed_auth,
       });
 
       const salt = await resolveSaltForServer(deps);
@@ -412,9 +462,12 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
         geminiOtelPath: deps.geminiOtelPath,
         brainDir: deps.brainDir,
         historyPath: deps.historyPath,
+        cliLogDir: deps.cliLogDir,
+        hasMixedAuth: authContext.has_mixed_auth,
         saltPath: deps.saltPath,
         salt,
         models: modelsSnap.data.models,
+        normalizationRules: modelsSnap.data.normalization_rules,
         window,
         granularity: "hourly",
         product: "all",
@@ -439,6 +492,8 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
           active_auth_mode: authContext.active_auth_mode,
           has_mixed_auth: authContext.has_mixed_auth,
         },
+        authMode: auth_mode,
+        channels: registry,
       });
 
       return {
@@ -468,13 +523,35 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
       error_text: z.string().min(1).describe("Raw error message or JSON snippet."),
       product: z.enum(["agy", "cli", "api", "web"]).optional(),
       doctor_summary: z.string().optional(),
+      auth_mode: z
+        .string()
+        .default("auto")
+        .describe("Optional auth channel hint ('auto', 'google_oauth', 'gcp_vertex_adc', 'gcp_adc', 'gemini_api_key', 'vertex_express_key', or any registered channel_id)."),
     },
-    async ({ error_text, product }) => {
-      const [records, statusSnap, diagnosisSnap] = await Promise.all([
+    async ({ error_text, product, auth_mode }) => {
+      const [records, statusSnap, diagnosisSnap, channelsSnap] = await Promise.all([
         loadCombinedLocalRecords(deps),
         client.get("status"),
         client.get("diagnosis"),
+        client.get("channels"),
       ]);
+      const registry = ChannelRegistry.fromSnapshot(channelsSnap.data);
+      const [authContext, cliSignals] = await Promise.all([
+        deps.authContext
+          ? Promise.resolve(deps.authContext)
+          : detectAuthContext({ registry }),
+        deps.cliLogDir !== null
+          ? collectCliLogSignals({ cliLogDir: deps.cliLogDir, registry }).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      const latestCliEvent =
+        cliSignals && cliSignals.authEvents.length > 0
+          ? cliSignals.authEvents[cliSignals.authEvents.length - 1]
+          : undefined;
+      const cliChannel =
+        latestCliEvent && Date.now() - latestCliEvent.tsMs <= 12 * 3600_000
+          ? (latestCliEvent.channelId ?? latestCliEvent.authMode)
+          : undefined;
 
       const result = diagnoseError({
         errorText: error_text,
@@ -482,6 +559,10 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
         localRecords: records,
         statusSnapshot: statusSnap.data,
         diagnosisEntries: diagnosisSnap.data.entries,
+        authMode: auth_mode,
+        authContext,
+        cliChannel,
+        channels: registry,
       });
 
       return {
@@ -512,7 +593,7 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
     {
       task: z.string().optional().describe("Task description (e.g. 'architecture', 'multi-file refactor', 'quick qa', 'batch')."),
       model_id: z.string().optional().describe("Specific model id, api_model_id, or codename (e.g. 'neon', 'hydrogen', 'argon', 'gemini-3.8-flash')."),
-      provider: z.enum(["google", "antigravity", "all"]).default("all"),
+      provider: z.enum(["google", "antigravity", "anthropic", "all"]).default("all"),
       include_history: z.boolean().default(false),
     },
     async ({ task, model_id, provider, include_history }) => {
@@ -540,6 +621,7 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
             m.id.toLowerCase().includes(needle) ||
             m.api_model_id.toLowerCase().includes(needle) ||
             m.display_name.toLowerCase().includes(needle) ||
+            Boolean(m.aliases?.some((a) => a.toLowerCase().includes(needle))) ||
             (m.codename && m.codename.toLowerCase().includes(needle)),
         );
       } else if (task) {
@@ -567,6 +649,10 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
           })
           .sort((a, b) => b.score - a.score);
         matched = scored.slice(0, 3).map((s) => s.model);
+      } else if (!include_history) {
+        matched = models.filter(
+          (m) => m.lifecycle !== "deprecated" && m.lifecycle !== "removed",
+        );
       }
 
       const history =
@@ -631,24 +717,30 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
           "Workspace directory for project-scoped filtering (defaults to process.cwd() when scope='project'; hashed locally and never returned).",
         ),
       auth_mode: z
-        .enum(["all", "google_oauth", "gcp_adc", "api_key", "unknown"])
-        .default("all"),
+        .string()
+        .default("all")
+        .describe("Optional auth channel filter ('all', 'google_oauth', 'gcp_vertex_adc', 'gcp_adc', 'gemini_api_key', 'vertex_express_key', 'unknown', or any registered channel_id)."),
     },
     async ({ plan, product, timezone, scope, workspace_dir, auth_mode }) => {
       const nowMs = Date.now();
       const since7d = nowMs - 7 * 86400 * 1000;
-      const [statusSnap, quotasSnap, updatesSnap, authContext, projectHash] =
+      const [statusSnap, quotasSnap, updatesSnap, channelsSnap, projectHash] =
         await Promise.all([
           client.get("status"),
           client.get("quotas"),
           client.get("updates"),
-          deps.authContext ? Promise.resolve(deps.authContext) : detectAuthContext(),
+          client.get("channels"),
           resolveScopeProjectHash(scope, workspace_dir, deps),
         ]);
+      const registry = ChannelRegistry.fromSnapshot(channelsSnap.data);
+      const authContext = deps.authContext
+        ? deps.authContext
+        : await detectAuthContext({ cliLogDir: deps.cliLogDir, registry });
 
       const merged = await loadMergedUsageRecords(deps, {
         product: "all",
         activeAuthMode: authContext.active_auth_mode,
+        hasMixedAuth: authContext.has_mixed_auth,
         sinceMs: since7d,
         nowMs,
       });
@@ -658,12 +750,14 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
         "global",
         undefined,
         auth_mode,
+        registry,
       );
       const effectiveRecords = filterRecordsByScopeAndAuth(
         merged.records,
         scope,
         projectHash,
         auth_mode,
+        registry,
       );
       const effectiveTotalTokens7d = effectiveRecords.reduce(
         (sum, r) => sum + r.input_tokens + (r.cache_read_tokens ?? 0) + r.output_tokens,

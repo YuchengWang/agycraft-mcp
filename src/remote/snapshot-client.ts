@@ -1,7 +1,12 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { getCacheDir, getSnapshotsDir } from "../paths.js";
-import type { SnapshotMap, SnapshotName } from "../types.js";
+import { getCacheDir, getPackageVersion, getSnapshotsDir } from "../paths.js";
+import type {
+  ModelsSnapshot,
+  NormalizationRules,
+  SnapshotMap,
+  SnapshotName,
+} from "../types.js";
 
 const DEFAULT_DATA_URL = "https://modelcraft.dev/data/v1";
 
@@ -12,11 +17,13 @@ const TTL_MS: Record<SnapshotName, number> = {
   chronicle: 6 * 60 * 60 * 1000,
   diagnosis: 6 * 60 * 60 * 1000,
   quotas: 6 * 60 * 60 * 1000,
+  channels: 6 * 60 * 60 * 1000,
 };
 
 interface CacheMeta {
   etag: string | null;
   fetched_at_ms: number;
+  pkg_version?: string;
 }
 
 export interface SnapshotFetchResult<T> {
@@ -31,6 +38,99 @@ export interface SnapshotClientOptions {
   fetchFn?: typeof fetch;
   offlineOnly?: boolean;
   timeoutMs?: number;
+  pkgVersion?: string;
+}
+
+function getProviderId(p: string | { id: string }): string {
+  return typeof p === "string" ? p : p.id;
+}
+
+function mergeNormalizationRules(
+  remote?: NormalizationRules,
+  fallback?: NormalizationRules,
+): NormalizationRules | undefined {
+  if (!remote) return fallback;
+  if (!fallback) return remote;
+  return {
+    rules_version: remote.rules_version ?? fallback.rules_version,
+    placeholder_prefixes: remote.placeholder_prefixes ?? fallback.placeholder_prefixes,
+    enum_mappings: remote.enum_mappings ?? fallback.enum_mappings,
+    prefix_strip_patterns: remote.prefix_strip_patterns ?? fallback.prefix_strip_patterns,
+    suffix_strip_patterns: remote.suffix_strip_patterns ?? fallback.suffix_strip_patterns,
+    version_format_rules: remote.version_format_rules ?? fallback.version_format_rules,
+    fallback_pricing: remote.fallback_pricing ?? fallback.fallback_pricing,
+  };
+}
+
+/**
+ * Anti-regression merge for remote models.json:
+ * Keeps all remote entries as authoritative, while backfilling any missing
+ * providers or historical/anthropic models from bundledFallback.
+ */
+export function mergeModelsSnapshotWithFallback(
+  remote: ModelsSnapshot,
+  fallback: ModelsSnapshot,
+): ModelsSnapshot {
+  const remoteProviders = Array.isArray(remote.providers) ? remote.providers : [];
+  const fallbackProviders = Array.isArray(fallback.providers) ? fallback.providers : [];
+  const seenProviderIds = new Set(remoteProviders.map((p) => getProviderId(p).toLowerCase()));
+  const mergedProviders = [
+    ...remoteProviders,
+    ...fallbackProviders.filter((p) => !seenProviderIds.has(getProviderId(p).toLowerCase())),
+  ];
+
+  const remoteModels = Array.isArray(remote.models) ? remote.models : [];
+  const fallbackModels = Array.isArray(fallback.models) ? fallback.models : [];
+  const seenIds = new Set(remoteModels.map((m) => m.id.toLowerCase()));
+  const seenApiIds = new Set(remoteModels.map((m) => m.api_model_id.toLowerCase()));
+  const mergedModels = [
+    ...remoteModels,
+    ...fallbackModels.filter(
+      (m) =>
+        !seenIds.has(m.id.toLowerCase()) &&
+        !seenApiIds.has(m.api_model_id.toLowerCase()),
+    ),
+  ];
+
+  const mergedRules = mergeNormalizationRules(
+    remote.normalization_rules,
+    fallback.normalization_rules,
+  );
+
+  const mergedRecipes =
+    Array.isArray(remote.orchestrator_recipes) && remote.orchestrator_recipes.length > 0
+      ? remote.orchestrator_recipes
+      : (fallback.orchestrator_recipes ?? []);
+
+  return {
+    ...remote,
+    providers: mergedProviders,
+    models: mergedModels,
+    ...(mergedRules ? { normalization_rules: mergedRules } : {}),
+    orchestrator_recipes: mergedRecipes,
+  };
+}
+
+function isCachedNewerThanBundled(cachedData: unknown, bundledData: unknown): boolean {
+  const cachedTs =
+    cachedData &&
+    typeof cachedData === "object" &&
+    "generated_at" in cachedData &&
+    typeof (cachedData as { generated_at?: unknown }).generated_at === "string"
+      ? Date.parse((cachedData as { generated_at: string }).generated_at)
+      : Number.NaN;
+  const bundledTs =
+    bundledData &&
+    typeof bundledData === "object" &&
+    "generated_at" in bundledData &&
+    typeof (bundledData as { generated_at?: unknown }).generated_at === "string"
+      ? Date.parse((bundledData as { generated_at: string }).generated_at)
+      : Number.NaN;
+
+  if (Number.isNaN(cachedTs) || Number.isNaN(bundledTs)) {
+    return false;
+  }
+  return cachedTs > bundledTs;
 }
 
 /**
@@ -47,6 +147,7 @@ export class SnapshotClient {
   private readonly fetchFn: typeof fetch;
   private readonly offlineOnly: boolean;
   private readonly timeoutMs: number;
+  private readonly pkgVersion: string;
 
   constructor(options?: SnapshotClientOptions) {
     const envUrl = process.env.MODELCRAFT_DATA_URL?.trim();
@@ -60,6 +161,7 @@ export class SnapshotClient {
     this.offlineOnly =
       options?.offlineOnly ?? process.env.AGYCRAFT_OFFLINE === "1";
     this.timeoutMs = options?.timeoutMs ?? 4000;
+    this.pkgVersion = options?.pkgVersion ?? getPackageVersion();
   }
 
   async get<K extends SnapshotName>(
@@ -70,30 +172,31 @@ export class SnapshotClient {
     const ttl = TTL_MS[name];
 
     const cached = await this.readCache<SnapshotMap[K]>(cacheFile, metaFile);
+    const versionMatches = cached?.meta.pkg_version === this.pkgVersion;
     const now = Date.now();
 
-    if (cached && now - cached.meta.fetched_at_ms < ttl) {
+    if (cached && versionMatches && now - cached.meta.fetched_at_ms < ttl) {
       return { data: cached.data, source: "cache" };
     }
 
     if (!this.offlineOnly) {
       const remoteResult = await this.fetchRemote<SnapshotMap[K]>(
         name,
-        cached?.meta.etag ?? null,
+        versionMatches ? (cached?.meta.etag ?? null) : null,
         cacheFile,
         metaFile,
-        cached?.data ?? null,
+        versionMatches ? (cached?.data ?? null) : null,
       );
       if (remoteResult) {
         return remoteResult;
       }
     }
 
-    if (cached) {
+    const fallback = await this.readBundledFallback<SnapshotMap[K]>(name);
+    if (cached && versionMatches && isCachedNewerThanBundled(cached.data, fallback)) {
       return { data: cached.data, source: "cache" };
     }
 
-    const fallback = await this.readBundledFallback<SnapshotMap[K]>(name);
     return { data: fallback, source: "bundled_fallback" };
   }
 
@@ -122,7 +225,11 @@ export class SnapshotClient {
   ): Promise<void> {
     try {
       await mkdir(this.cacheDir, { recursive: true });
-      const meta: CacheMeta = { etag, fetched_at_ms: Date.now() };
+      const meta: CacheMeta = {
+        etag,
+        fetched_at_ms: Date.now(),
+        pkg_version: this.pkgVersion,
+      };
       await Promise.all([
         writeFile(cacheFile, JSON.stringify(data), "utf8"),
         writeFile(metaFile, JSON.stringify(meta), "utf8"),
@@ -166,7 +273,20 @@ export class SnapshotClient {
         return null;
       }
 
-      const data = (await resp.json()) as T;
+      let data = (await resp.json()) as T;
+      if (name === "models") {
+        const modelsData = data as unknown as ModelsSnapshot;
+        if (!modelsData || !Array.isArray(modelsData.models) || modelsData.models.length === 0) {
+          return null;
+        }
+        try {
+          const fallback = await this.readBundledFallback<ModelsSnapshot>("models");
+          data = mergeModelsSnapshotWithFallback(modelsData, fallback) as unknown as T;
+        } catch {
+          // Proceed with remote models snapshot if bundled fallback is unavailable
+        }
+      }
+
       const newEtag = resp.headers.get("etag");
       await this.writeCache(cacheFile, metaFile, data, newEtag);
       return { data, source: "remote" };

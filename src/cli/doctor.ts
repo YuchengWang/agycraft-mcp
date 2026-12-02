@@ -4,6 +4,27 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { detectAuthContext } from "../collectors/auth-detector.js";
+import {
+  ChannelRegistry,
+  loadBundledChannelRegistry,
+} from "../collectors/channel-registry.js";
+import { getSnapshotsDir } from "../paths.js";
+import {
+  queryRollups,
+  readRollupCostSummary,
+  type AuthChannelCostGroup,
+  type CostSummaryWindow,
+  type DeprecatedModelInUse,
+  type ModelAuthCostRow,
+  type RollupWindowCostSummary,
+} from "../storage/rollups.js";
+import type {
+  AuthMode,
+  ChannelsSnapshot,
+  ModelEntry,
+  ModelsSnapshot,
+} from "../types.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -17,6 +38,7 @@ export interface DoctorCheckItem {
     | "auth_env"
     | "network_ssl"
     | "context_hygiene"
+    | "cost_usage"
     | "safety_guardrail";
   severity: CheckSeverity;
   title: string;
@@ -45,6 +67,40 @@ export interface DoctorOptions {
   mcpConfigPaths?: string[];
   settingsJsonPaths?: string[];
   skipBinaryChecks?: boolean;
+  rollupsDir?: string;
+  snapshotsDir?: string;
+  authMode?: AuthMode;
+  channels?: ChannelsSnapshot | ChannelRegistry;
+  nowMs?: number;
+}
+
+export interface DoctorCostOptions {
+  window?: CostSummaryWindow;
+  cwd?: string;
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+  rollupsDir?: string;
+  usageLogPath?: string;
+  geminiOtelPath?: string;
+  brainDir?: string | null;
+  historyPath?: string | null;
+  cliLogDir?: string | null;
+  saltPath?: string;
+  snapshotsDir?: string;
+  nowMs?: number;
+}
+
+export interface DoctorCostReport {
+  generated_at: string;
+  window: CostSummaryWindow;
+  data_source: "rollups" | "memory_fallback";
+  auth_groups: AuthChannelCostGroup[];
+  by_model_auth: ModelAuthCostRow[];
+  deprecated_models_in_use: DeprecatedModelInUse[];
+  rate_limit_429_count: number;
+  total_requests: number;
+  total_tokens: number;
+  notes: string[];
 }
 
 const SENSITIVE_KEY_RE = /(TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|AUTH)/i;
@@ -87,6 +143,40 @@ tmp/
 # VCS
 .git/
 `;
+
+async function loadOfflineModelsSnapshot(
+  snapshotsDir?: string,
+): Promise<{ models: ModelEntry[]; normalization_rules?: ModelsSnapshot["normalization_rules"] }> {
+  const dir = snapshotsDir ?? getSnapshotsDir();
+  try {
+    const raw = await readFile(join(dir, "models.json"), "utf8");
+    const parsed = JSON.parse(raw) as ModelsSnapshot;
+    return {
+      models: Array.isArray(parsed.models) ? parsed.models : [],
+      normalization_rules: parsed.normalization_rules,
+    };
+  } catch {
+    return { models: [] };
+  }
+}
+
+function formatChannelSummaryText(winSummary: RollupWindowCostSummary): string {
+  if (winSummary.by_auth_channel.length === 0) {
+    return "no usage recorded";
+  }
+  return winSummary.by_auth_channel
+    .map((g) => {
+      const usd = `$${g.estimated_total_usd.toFixed(2)}`;
+      if (g.auth_mode === "google_oauth") {
+        return `Shadow Cost (Shared Quota Pressure): ~${usd} equiv`;
+      }
+      if (g.auth_mode === "gcp_adc" || g.auth_mode === "api_key") {
+        return `Estimated GCP / API Spend: ~${usd} est.`;
+      }
+      return `Unattributed Est.: ~${usd}`;
+    })
+    .join(" | ");
+}
 
 async function fileExists(filePath: string): Promise<boolean> {
   try {
@@ -252,6 +342,26 @@ export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> 
   const cwd = options?.cwd ?? process.cwd();
   const home = options?.homeDir ?? homedir();
   const env = options?.env ?? process.env;
+  const registry =
+    options?.channels instanceof ChannelRegistry
+      ? options.channels
+      : options?.channels
+        ? ChannelRegistry.fromSnapshot(options.channels)
+        : loadBundledChannelRegistry(options?.snapshotsDir);
+  const authContext = await detectAuthContext({
+    homeDir: home,
+    env,
+    registry,
+    nowMs: options?.nowMs,
+  });
+  const targetChannelId =
+    options?.authMode && options.authMode !== "unknown"
+      ? registry.resolveChannelId(options.authMode)
+      : (authContext.active_channel_id ?? registry.resolveChannelId(authContext.active_auth_mode));
+  const activeChannel =
+    targetChannelId && targetChannelId !== "unknown"
+      ? registry.getChannel(targetChannelId)
+      : undefined;
   const checks: DoctorCheckItem[] = [];
 
   // 1. Node.js version check (Node 20+ supported, Node 22+ LTS recommended)
@@ -353,6 +463,47 @@ export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> 
       severity: "ok",
       title: "Auth environment variables checked (boolean presence only)",
       detail: `GEMINI_API_KEY/GOOGLE_API_KEY set: ${hasGeminiApiKey}, GOOGLE_CLOUD_PROJECT set: ${hasGcpProject}.`,
+    });
+  }
+
+  // 4b. Multi-channel auth isolation check (driven by ChannelRegistry)
+  const detectedChannelIds = authContext.detected_channels ?? authContext.detected_modes;
+  if (authContext.has_mixed_auth) {
+    const channelHints = detectedChannelIds
+      .map((id) => {
+        const ch = registry.getChannel(id);
+        const conflicts = authContext.env_conflicts?.[id] ?? [];
+        const iso = ch?.definition.recommended_behaviors.isolation_commands.join(" && ");
+        return ch
+          ? `${id}${conflicts.length > 0 ? ` (conflicts: ${conflicts.join(", ")})` : ""}${iso ? ` -> ${iso}` : ""}`
+          : id;
+      })
+      .join(" | ");
+    const verifyHint = activeChannel?.definition.recommended_behaviors.verify_command;
+    checks.push({
+      id: "auth_mixed_isolation",
+      category: "auth_env",
+      severity: "warn",
+      title: `Mixed auth channels detected (${detectedChannelIds.join(", ")})`,
+      detail: authContext.isolation_note,
+      fix_hint: `Isolate active channel: ${channelHints}${verifyHint ? ` | Verify: ${verifyHint}` : ""}`,
+    });
+  } else if (activeChannel) {
+    checks.push({
+      id: "auth_mixed_isolation",
+      category: "auth_env",
+      severity: "ok",
+      title: `Auth channel isolated (${activeChannel.channelId})`,
+      detail: `${activeChannel.definition.display_name} (${activeChannel.definition.billing_model}, window: ${activeChannel.definition.quota_reset_policy.window_type}).`,
+      fix_hint: activeChannel.definition.recommended_behaviors.verify_command,
+    });
+  } else {
+    checks.push({
+      id: "auth_mixed_isolation",
+      category: "auth_env",
+      severity: "info",
+      title: "No active local auth channel detected",
+      detail: authContext.isolation_note,
     });
   }
 
@@ -458,15 +609,19 @@ export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> 
   }
   const estimatedRuleTokens = Math.ceil(totalRuleBytes / 4);
   if (estimatedRuleTokens > 3000) {
+    const channelHint = activeChannel
+      ? ` Active channel (${activeChannel.channelId}): ${activeChannel.definition.recommended_behaviors.kv_cache_guidance}`
+      : "";
     checks.push({
       id: "global_rules_bloat",
       category: "context_hygiene",
       severity: "warn",
       title: `Global rules token bloat (~${estimatedRuleTokens} tokens across ${foundRuleFiles} file(s))`,
       detail:
-        "Large always-loaded rule files are re-sent on every single turn and inflate 5h/7d token consumption.",
-      fix_hint:
-        "Keep global rules under ~2,000 tokens and move domain-specific instructions into on-demand SKILL.md files.",
+        activeChannel?.definition.quota_reset_policy.window_type === "rolling_5h_7d"
+          ? "Large always-loaded rule files are re-sent on every single turn and inflate 5h/7d token consumption."
+          : "Large always-loaded rule files are re-sent on every single turn and increase per-turn input token spend.",
+      fix_hint: `Keep global rules under ~2,000 tokens and move domain-specific instructions into on-demand SKILL.md files.${channelHint}`,
     });
   } else {
     checks.push({
@@ -478,7 +633,71 @@ export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> 
     });
   }
 
-  // 8. Safety guardrail check
+  // 8. Offline, zero-write, lock-free rollup cost_summary & deprecated model alerts
+  const modelsSnapshot = await loadOfflineModelsSnapshot(options?.snapshotsDir);
+  const costSummary = await readRollupCostSummary({
+    rollupsDir: options?.rollupsDir,
+    models: modelsSnapshot.models,
+    normalizationRules: modelsSnapshot.normalization_rules,
+    nowMs: options?.nowMs,
+  });
+
+  if (!costSummary.has_cache) {
+    checks.push({
+      id: "cost_summary",
+      category: "cost_usage",
+      severity: "info",
+      title: "Cost summary: no local rollups cache yet",
+      detail:
+        "No cached rollups/hourly/*.json found (zero-scan fast path). Run 'agycraft-mcp doctor --cost' or call MCP usage tools to warm local stats.",
+    });
+  } else {
+    const w5h = costSummary.windows["5h"];
+    const w24h = costSummary.windows["24h"];
+    const has429 = w5h.rate_limit_429_count > 0;
+    checks.push({
+      id: "cost_summary",
+      category: "cost_usage",
+      severity: has429 ? "warn" : "ok",
+      title: has429
+        ? `Cost summary (5h: ${w5h.total_requests} reqs, ${w5h.rate_limit_429_count} x 429; 24h: ${w24h.total_requests} reqs)`
+        : `Cost summary (5h: ${w5h.total_requests} reqs | 24h: ${w24h.total_requests} reqs)`,
+      detail: `5h -> ${formatChannelSummaryText(w5h)} || 24h -> ${formatChannelSummaryText(w24h)}`,
+      ...(has429
+        ? {
+            fix_hint: activeChannel
+              ? `429 rate limits detected in last 5h (${activeChannel.channelId}): ${activeChannel.definition.recommended_behaviors.throttling_guidance}`
+              : "429 rate limits detected in last 5h. Run `npx agycraft-mcp preflight` to inspect live upstream status.json.",
+          }
+        : {}),
+    });
+
+    if (w24h.deprecated_models_in_use.length > 0) {
+      const depList = w24h.deprecated_models_in_use
+        .map(
+          (d) =>
+            `${d.model} (${d.lifecycle}${d.deprecated_date ? `, deprecated ${d.deprecated_date}` : ""})`,
+        )
+        .join("; ");
+      const hints = w24h.deprecated_models_in_use
+        .map((d) =>
+          d.replacement_model_id
+            ? `${d.model} -> ${d.replacement_model_id}`
+            : `${d.model} -> migrate to active model`,
+        )
+        .join("; ");
+      checks.push({
+        id: "deprecated_model_in_use",
+        category: "cost_usage",
+        severity: "warn",
+        title: `Deprecated/removed model(s) detected in last 24h (${w24h.deprecated_models_in_use.length})`,
+        detail: `Used recently: ${depList}.`,
+        fix_hint: `Migrate to recommended replacements: ${hints}.`,
+      });
+    }
+  }
+
+  // 9. Safety guardrail check
   checks.push({
     id: "git_safety_guardrail",
     category: "safety_guardrail",
@@ -542,5 +761,121 @@ export function formatDoctorReport(report: DoctorReport): string {
     lines.push(report.geminiignore_template.trimEnd());
   }
 
+  return lines.join("\n");
+}
+
+export async function runDoctorCost(
+  options?: DoctorCostOptions,
+): Promise<DoctorCostReport> {
+  const window: CostSummaryWindow = options?.window ?? "24h";
+  const nowMs = options?.nowMs ?? Date.now();
+  const [modelsSnapshot, authContext] = await Promise.all([
+    loadOfflineModelsSnapshot(options?.snapshotsDir),
+    detectAuthContext({
+      homeDir: options?.homeDir,
+      env: options?.env,
+    }),
+  ]);
+
+  const rollupRes = await queryRollups({
+    rollupsDir: options?.rollupsDir,
+    usageLogPath: options?.usageLogPath,
+    geminiOtelPath: options?.geminiOtelPath,
+    brainDir: options?.brainDir,
+    historyPath: options?.historyPath,
+    cliLogDir: options?.cliLogDir,
+    saltPath: options?.saltPath,
+    models: modelsSnapshot.models,
+    normalizationRules: modelsSnapshot.normalization_rules,
+    window,
+    granularity: "hourly",
+    product: "all",
+    scope: "global",
+    authMode: "all",
+    readonly: true,
+    coldBrainDays: 1,
+    transcriptAuthMode: authContext.active_auth_mode,
+    hasMixedAuth: authContext.has_mixed_auth,
+    nowMs,
+  });
+
+  const breakdown: RollupWindowCostSummary = rollupRes.cost_breakdown ?? {
+    window,
+    by_model_auth: [],
+    by_auth_channel: [],
+    deprecated_models_in_use: [],
+    rate_limit_429_count: 0,
+    total_requests: 0,
+    total_tokens: 0,
+  };
+
+  const notes: string[] = [
+    "Shadow Cost (google_oauth) measures shared subscription quota pressure only and is strictly separated from Estimated GCP / API Spend.",
+    "100% local readonly calculation; zero session hashes, project hashes, or local paths exposed.",
+  ];
+  if (breakdown.rate_limit_429_count > 0) {
+    notes.push(
+      `Detected ${breakdown.rate_limit_429_count} rate-limit (429) event(s). Run \`npx agycraft-mcp preflight\` to check live upstream status.json.`,
+    );
+  }
+  if (breakdown.deprecated_models_in_use.length > 0) {
+    const replacements = breakdown.deprecated_models_in_use
+      .map((d) => `${d.model} -> ${d.replacement_model_id ?? "active model"}`)
+      .join("; ");
+    notes.push(`Deprecated/removed model(s) in window: ${replacements}.`);
+  }
+
+  return {
+    generated_at: new Date(nowMs).toISOString(),
+    window,
+    data_source: rollupRes.time_series_meta.source,
+    auth_groups: breakdown.by_auth_channel,
+    by_model_auth: breakdown.by_model_auth,
+    deprecated_models_in_use: breakdown.deprecated_models_in_use,
+    rate_limit_429_count: breakdown.rate_limit_429_count,
+    total_requests: breakdown.total_requests,
+    total_tokens: breakdown.total_tokens,
+    notes,
+  };
+}
+
+export function formatDoctorCostReport(report: DoctorCostReport): string {
+  const lines: string[] = [
+    `agycraft-mcp doctor --cost (window: ${report.window}, source: ${report.data_source}, readonly)`,
+    "================================================================",
+  ];
+
+  if (report.auth_groups.length === 0) {
+    lines.push("No token usage recorded in this window.");
+  } else {
+    lines.push("Channel Cost Summary (strictly isolated by auth_mode):");
+    for (const g of report.auth_groups) {
+      const suffix = g.auth_mode === "google_oauth" ? "equiv" : "est.";
+      lines.push(
+        `  - ${g.label} [${g.auth_mode}]: ~$${g.estimated_total_usd.toFixed(4)} ${suffix} (${g.requests} reqs, ${g.total_tokens.toLocaleString()} tokens, saved ~$${g.estimated_cache_savings_usd.toFixed(4)})`,
+      );
+    }
+
+    lines.push("");
+    lines.push("Breakdown by Canonical Model x Auth Mode:");
+    for (const row of report.by_model_auth) {
+      const estTag =
+        row.estimated_requests > 0
+          ? ` [est_from_cli_log:${row.estimated_requests}]`
+          : "";
+      const depTag =
+        row.lifecycle === "deprecated" || row.lifecycle === "removed"
+          ? ` [${row.lifecycle.toUpperCase()} -> ${row.replacement_model_id ?? "migrate"}]`
+          : "";
+      lines.push(
+        `  * ${row.model} (${row.auth_mode})${depTag}${estTag}: ${row.requests} reqs | ${row.total_tokens.toLocaleString()} tok | cache ${row.cache_hit_rate_pct}% | ~$${row.estimated_total_usd.toFixed(4)} (saved ~$${row.estimated_cache_savings_usd.toFixed(4)})`,
+      );
+    }
+  }
+
+  lines.push("");
+  for (const note of report.notes) {
+    lines.push(`Note: ${note}`);
+  }
   return lines.join("\n");
 }

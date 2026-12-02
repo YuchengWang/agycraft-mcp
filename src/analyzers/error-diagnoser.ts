@@ -1,9 +1,23 @@
 import type { UsageRecord } from "../collectors/agy-hook.js";
+import {
+  ChannelRegistry,
+  loadBundledChannelRegistry,
+} from "../collectors/channel-registry.js";
 import type {
+  AuthContext,
+  AuthMode,
+  ChannelsSnapshot,
   DiagnosisCommand,
   DiagnosisEntry,
   StatusSnapshot,
 } from "../types.js";
+import {
+  applyChannelPrescription,
+  findChannelVariant,
+  isEntryApplicableToChannel,
+  resolveErrorAuthChannel,
+  type AuthChannelAnalysis,
+} from "./channel-diagnosis.js";
 
 export interface DiagnosisResult {
   matched: boolean;
@@ -25,6 +39,7 @@ export interface DiagnosisResult {
     retry_delay: string | null;
     quota_metric: string | null;
   };
+  auth_channel_analysis?: AuthChannelAnalysis;
 }
 
 interface PatternRule {
@@ -535,12 +550,31 @@ export function diagnoseError(options: {
   localRecords?: UsageRecord[];
   statusSnapshot?: StatusSnapshot | null;
   diagnosisEntries?: DiagnosisEntry[];
+  authMode?: AuthMode | "auto";
+  authContext?: AuthContext;
+  cliChannel?: string;
+  channels?: ChannelsSnapshot | ChannelRegistry;
   nowMs?: number;
 }): DiagnosisResult {
   const text = options.errorText;
   const lowerText = text.toLowerCase();
   const signals = extractSignals(text);
   const nowMs = options.nowMs ?? Date.now();
+  const registry =
+    options.channels instanceof ChannelRegistry
+      ? options.channels
+      : options.channels
+        ? ChannelRegistry.fromSnapshot(options.channels)
+        : loadBundledChannelRegistry();
+
+  const { resolvedChannel, analysis: authChannelAnalysis } = resolveErrorAuthChannel({
+    errorText: text,
+    authMode: options.authMode,
+    authContext: options.authContext,
+    cliChannel: options.cliChannel,
+    registry,
+  });
+
   const upstreamStatus = options.statusSnapshot?.overall_status ?? "unknown";
   const hasActiveIncident =
     upstreamStatus === "degraded" ||
@@ -589,6 +623,9 @@ export function diagnoseError(options: {
     ) {
       continue;
     }
+    if (!isEntryApplicableToChannel(entry, resolvedChannel, registry)) {
+      continue;
+    }
     let score = 0;
     let hasSpecificSignal = false;
     const codeSet = new Set((entry.error_codes ?? []).map((c) => c.toLowerCase()));
@@ -616,13 +653,30 @@ export function diagnoseError(options: {
       score += 25;
       hasSpecificSignal = true;
     }
+    if (
+      resolvedChannel !== "unknown" &&
+      resolvedChannel !== "mixed_ambiguous" &&
+      entry.applicable_auth_modes?.some((m) => registry.matchesChannel(m, resolvedChannel))
+    ) {
+      score += 20;
+    }
+    if (findChannelVariant(entry, resolvedChannel, registry)) {
+      score += 15;
+    }
     if (hasSpecificSignal && score > bestScore) {
       bestScore = score;
       remoteMatch = entry;
     }
   }
 
-  const chosen = remoteMatch ?? matchedRule?.fallback ?? null;
+  const rawChosen = remoteMatch ?? matchedRule?.fallback ?? null;
+  const chosen = rawChosen
+    ? applyChannelPrescription({
+        chosen: rawChosen,
+        resolvedChannel,
+        registry,
+      })
+    : null;
 
   if (!chosen) {
     return {
@@ -651,21 +705,40 @@ export function diagnoseError(options: {
       official_source_url: "https://aistudio.google.com/docs/troubleshooting",
       upstream_status: upstreamStatus,
       extracted_signals: signals,
+      auth_channel_analysis: authChannelAnalysis,
     };
   }
 
-  // Cross-correlate local 5h usage & upstream status for attribution
+  // Cross-correlate local 5h usage (strictly isolated by resolvedChannel) & upstream status for attribution
+  const resolvedChannelDef =
+    resolvedChannel !== "unknown" && resolvedChannel !== "mixed_ambiguous"
+      ? registry.getChannel(resolvedChannel)
+      : undefined;
+  const windowType = resolvedChannelDef?.definition.quota_reset_policy.window_type;
+  const isRollingBucketChannel = !windowType || windowType === "rolling_5h_7d";
+
   let attribution = `Matched fault domain: ${chosen.domain}.`;
   if (chosen.domain === "quota") {
     const fiveHoursAgo = nowMs - 5 * 3600 * 1000;
-    const recentRecords = (options.localRecords ?? []).filter(
-      (r) => Date.parse(r.ts) >= fiveHoursAgo,
-    );
+    const recentRecords = (options.localRecords ?? []).filter((r) => {
+      if (Date.parse(r.ts) < fiveHoursAgo) {
+        return false;
+      }
+      if (resolvedChannel !== "unknown" && resolvedChannel !== "mixed_ambiguous" && r.auth_mode) {
+        return registry.matchesChannel(r.auth_mode, resolvedChannel);
+      }
+      return true;
+    });
     const recentTokens = recentRecords.reduce(
       (sum, r) => sum + r.input_tokens + r.output_tokens,
       0,
     );
-    if (lowerText.includes("limit: 0") || (recentRecords.length > 0 && recentTokens < 50_000)) {
+
+    if (!isRollingBucketChannel && resolvedChannelDef) {
+      attribution = hasActiveIncident
+        ? `POSSIBLE UPSTREAM INCIDENT (${upstreamStatus}) on ${resolvedChannelDef.definition.display_name}: ${resolvedChannelDef.definition.recommended_behaviors.throttling_guidance}`
+        : `${resolvedChannelDef.definition.display_name} (${resolvedChannelDef.definition.billing_model}, ${recentRecords.length} recent channel turns / ${recentTokens.toLocaleString()} tokens): ${resolvedChannelDef.definition.recommended_behaviors.throttling_guidance}`;
+    } else if (lowerText.includes("limit: 0") || (recentRecords.length > 0 && recentTokens < 50_000)) {
       attribution =
         "LIKELY FALSE EXHAUSTION / ENTITLEMENT DESYNC: Local 5h usage is very low (<50k tokens) or `limit: 0` was returned. Check billing/account sync or Reset Onboarding before waiting.";
     } else if (recentTokens >= 500_000) {
@@ -700,5 +773,6 @@ export function diagnoseError(options: {
     official_source_url: chosen.official_source_url ?? null,
     upstream_status: upstreamStatus,
     extracted_signals: signals,
+    auth_channel_analysis: authChannelAnalysis,
   };
 }

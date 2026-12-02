@@ -2,8 +2,16 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it, expect } from "vitest";
 import type { UsageRecord } from "../src/collectors/agy-hook.js";
-import type { DiagnosisSnapshot } from "../src/types.js";
-import { analyzeTokenWindow } from "../src/analyzers/token-window.js";
+import type { DiagnosisSnapshot, ModelsSnapshot, NormalizationRules } from "../src/types.js";
+import {
+  analyzeTokenWindow,
+  estimateTokenCosts,
+  findModelEntry,
+  findModelPricing,
+  isZeroTokenUnknownLifecycleEvent,
+  normalizeModelId,
+  normalizeModelInfo,
+} from "../src/analyzers/token-window.js";
 import { analyzeAntipatterns } from "../src/analyzers/antipatterns.js";
 import { diagnoseError } from "../src/analyzers/error-diagnoser.js";
 import { computeResetCountdown } from "../src/analyzers/countdown.js";
@@ -754,5 +762,249 @@ describe("Analyzers", () => {
     expect(projectReport.healthy).toBe(true);
     expect(projectReport.executive_summary).toContain("69.6% of global volume");
     expect(projectReport.executive_summary).toContain("Status: healthy");
+  });
+
+  it("uses calibrated Vertex AI pricing ($1.50/$7.50, $0.15 cached 10%) for gemini-3.8-flash", () => {
+    const modelsSnap = JSON.parse(
+      readFileSync(join(process.cwd(), "snapshots", "models.json"), "utf8"),
+    ) as ModelsSnapshot;
+
+    const cost = estimateTokenCosts(
+      {
+        model: "gemini-3.8-flash",
+        uncachedInputTokens: 1_000_000,
+        cacheReadTokens: 1_000_000,
+        outputTokens: 1_000_000,
+      },
+      modelsSnap.models,
+    );
+
+    expect(cost.pricing.input).toBe(1.5);
+    expect(cost.pricing.cachedInput).toBe(0.15);
+    expect(cost.pricing.output).toBe(7.5);
+    expect(cost.inputUsd).toBeCloseTo(1.65, 6);
+    expect(cost.cacheSavingsUsd).toBeCloseTo(1.35, 6);
+    expect(cost.outputUsd).toBeCloseTo(7.5, 6);
+    expect(cost.totalUsd).toBeCloseTo(9.15, 6);
+  });
+
+  it("prevents generic Flash codename from intercepting historical gemini-2.0/3.5/3.7-flash models", () => {
+    const modelsSnap = JSON.parse(
+      readFileSync(join(process.cwd(), "snapshots", "models.json"), "utf8"),
+    ) as ModelsSnapshot;
+
+    for (const histModel of ["gemini-3.5-flash", "gemini-3.7-flash"]) {
+      expect(findModelEntry(histModel, modelsSnap.models)).toBeUndefined();
+      const pricing = findModelPricing(histModel, modelsSnap.models);
+      expect(pricing.input).toBe(0.3);
+      expect(pricing.cachedInput).toBe(0.075);
+      expect(pricing.output).toBe(2.5);
+    }
+
+    expect(findModelEntry("gemini-2.0-flash", modelsSnap.models)?.id).toBe("gemini-2.0-flash");
+    expect(findModelEntry("gemini-4-neon-high", modelsSnap.models)?.id).toBe("gemini-4-neon");
+    expect(findModelEntry("agy-hydrogen-low", modelsSnap.models)?.id).toBe("gemini-4-hydrogen");
+
+    const flashLitePricing = findModelPricing("gemini-2.0-flash-lite", modelsSnap.models);
+    expect(flashLitePricing.input).toBe(0.075);
+    expect(flashLitePricing.output).toBe(0.3);
+
+    const legacyProPricing = findModelPricing("gemini-1.5-pro", modelsSnap.models);
+    expect(legacyProPricing.input).toBe(1.25);
+    expect(legacyProPricing.output).toBe(5.0);
+  });
+
+  it("matches official Claude catalog pricing for claude-sonnet-5-5-medium instead of DEFAULT_PRICING", () => {
+    const modelsSnap = JSON.parse(
+      readFileSync(join(process.cwd(), "snapshots", "models.json"), "utf8"),
+    ) as ModelsSnapshot;
+
+    expect(findModelEntry("claude-sonnet-5-5-medium", modelsSnap.models)?.id).toBe(
+      "claude-sonnet-5-5",
+    );
+    const sonnetPricing = findModelPricing("claude-sonnet-5-5-medium", modelsSnap.models);
+    expect(sonnetPricing).toEqual({
+      input: 3.0,
+      cachedInput: 0.3,
+      output: 15.0,
+      tier: "medium",
+    });
+
+    const opusPricing = findModelPricing("claude-opus-4-6", modelsSnap.models);
+    expect(opusPricing).toEqual({
+      input: 15.0,
+      cachedInput: 1.5,
+      output: 75.0,
+      tier: "high",
+    });
+
+    const haikuPricing = findModelPricing("claude-haiku-4-5", modelsSnap.models);
+    expect(haikuPricing).toEqual({
+      input: 0.8,
+      cachedInput: 0.08,
+      output: 4.0,
+      tier: "low",
+    });
+  });
+
+  it("retains deprecated gemini-3.8-flash pricing ($1.50/$7.50/$0.15) for historical token analysis", () => {
+    const modelsSnap = JSON.parse(
+      readFileSync(join(process.cwd(), "snapshots", "models.json"), "utf8"),
+    ) as ModelsSnapshot;
+
+    const entry = findModelEntry("gemini-3.8-flash", modelsSnap.models);
+    expect(entry?.id).toBe("gemini-3.8-flash");
+    expect(entry?.lifecycle).toBe("deprecated");
+
+    const pricing = findModelPricing("gemini-3.8-flash", modelsSnap.models);
+    expect(pricing.input).toBe(1.5);
+    expect(pricing.cachedInput).toBe(0.15);
+    expect(pricing.output).toBe(7.5);
+  });
+
+  it("normalizeModelId & normalizeModelInfo handle 4-step canonicalization and placeholder isolation", () => {
+    const modelsSnap = JSON.parse(
+      readFileSync(join(process.cwd(), "snapshots", "models.json"), "utf8"),
+    ) as ModelsSnapshot;
+    const catalog = modelsSnap.models;
+
+    expect(normalizeModelId("MODEL_TIER_FLASH_LITE", catalog)).toBe("gemini-3.5-flash-lite");
+    expect(normalizeModelId("sir_flash_lite", catalog)).toBe("gemini-3.5-flash-lite");
+    expect(normalizeModelId("MODEL_TIER_FLASH", catalog)).toBe("gemini-3.8-flash");
+    expect(normalizeModelId("agy-hydrogen", catalog)).toBe("gemini-4-hydrogen");
+
+    const ph = normalizeModelInfo("MODEL_PLACEHOLDER_M18", catalog);
+    expect(ph.isPlaceholder).toBe(true);
+    expect(ph.canonicalId).toBe("MODEL_PLACEHOLDER_M18");
+    expect(findModelPricing("MODEL_PLACEHOLDER_M18", catalog)).toEqual({
+      input: 0,
+      cachedInput: 0,
+      output: 0,
+      tier: "unknown",
+    });
+
+    const vertexClaude = normalizeModelInfo(
+      "projects/p1/locations/us-east5/publishers/anthropic/models/claude-sonnet-4-5@20250929",
+      catalog,
+    );
+    expect(vertexClaude.canonicalId).toBe("claude-sonnet-4-5");
+    expect(vertexClaude.isPlaceholder).toBe(false);
+
+    const tieredHydrogen = normalizeModelInfo("gemini-4-hydrogen-tiered-xhigh", catalog);
+    expect(tieredHydrogen.canonicalId).toBe("gemini-4-hydrogen");
+    expect(tieredHydrogen.thinkingTier).toBe("xhigh");
+
+    expect(normalizeModelId("gemini-4-hydrogen-sonar", catalog)).toBe("gemini-4-hydrogen");
+    expect(normalizeModelId("gemini-3-8-flash-preview-04-17", catalog)).toBe("gemini-3.8-flash");
+    expect(normalizeModelId("gemini-omni-1-2-flash", catalog)).toBe("gemini-omni-1.2-flash");
+    expect(normalizeModelId("claude-sonnet-4.5-thinking", catalog)).toBe("claude-sonnet-4-5");
+    expect(normalizeModelId("agy-hydrogen-thinking", catalog)).toBe("gemini-4-hydrogen");
+  });
+
+  it("folds model variant suffixes and aliases into canonical rows in analyzeTokenWindow", () => {
+    const modelsSnap = JSON.parse(
+      readFileSync(join(process.cwd(), "snapshots", "models.json"), "utf8"),
+    ) as ModelsSnapshot;
+
+    const nowMs = Date.parse("2026-12-01T12:00:00.000Z");
+    const records: UsageRecord[] = [
+      makeRecord({ ts: "2026-12-01T11:00:00.000Z", model: "gemini-4-hydrogen-medium", input_tokens: 1000, output_tokens: 200 }),
+      makeRecord({ ts: "2026-12-01T11:10:00.000Z", model: "gemini-4-hydrogen-tiered-high", input_tokens: 2000, output_tokens: 300 }),
+      makeRecord({ ts: "2026-12-01T11:20:00.000Z", model: "gemini-4-hydrogen-sonar", input_tokens: 3000, output_tokens: 400 }),
+      makeRecord({ ts: "2026-12-01T11:30:00.000Z", model: "agy-hydrogen", input_tokens: 4000, output_tokens: 500 }),
+    ];
+
+    const res = analyzeTokenWindow(records, {
+      window: "5h",
+      models: modelsSnap.models,
+      nowMs,
+    });
+
+    expect(res.by_model).toHaveLength(1);
+    expect(res.by_model[0]?.model).toBe("gemini-4-hydrogen");
+    expect(res.by_model[0]?.requests).toBe(4);
+    expect(res.by_model[0]?.input_tokens).toBe(10_000);
+    expect(res.by_model[0]?.output_tokens).toBe(1_400);
+  });
+
+  it("isolates 0-token unknown lifecycle events from by_model while preserving audit counts", () => {
+    const nowMs = Date.parse("2026-12-01T12:00:00.000Z");
+    const records: UsageRecord[] = [
+      makeRecord({
+        ts: "2026-12-01T11:00:00.000Z",
+        session_hash: "sess-hook-only",
+        model: "unknown",
+        input_tokens: 0,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+        error_code: "429",
+      }),
+      makeRecord({
+        ts: "2026-12-01T11:10:00.000Z",
+        session_hash: "sess-real",
+        model: "gemini-4-hydrogen",
+        input_tokens: 5000,
+        output_tokens: 500,
+      }),
+    ];
+
+    expect(isZeroTokenUnknownLifecycleEvent(records[0]!)).toBe(true);
+    expect(isZeroTokenUnknownLifecycleEvent(records[1]!)).toBe(false);
+
+    const res = analyzeTokenWindow(records, { window: "5h", nowMs });
+    expect(res.record_count).toBe(2);
+    expect(res.session_count).toBe(2);
+    expect(res.error_count).toBe(1);
+    expect(res.rate_limit_429_count).toBe(1);
+    expect(res.by_model).toHaveLength(1);
+    expect(res.by_model[0]?.model).toBe("gemini-4-hydrogen");
+  });
+
+  it("dynamically consumes server-driven normalization_rules without code changes", () => {
+    const modelsSnap = JSON.parse(
+      readFileSync(join(process.cwd(), "snapshots", "models.json"), "utf8"),
+    ) as ModelsSnapshot;
+
+    const customRules: NormalizationRules = {
+      rules_version: 99,
+      placeholder_prefixes: ["MODEL_PLACEHOLDER_", "INTERNAL_DUMMY_"],
+      enum_mappings: {
+        MODEL_NEW_INTERNAL_ENUM: "gemini-4-carbon",
+      },
+      suffix_strip_patterns: [
+        { pattern: "-fasttrack-([a-z0-9]+)$", capture_thinking_tier_group: 1 },
+        { pattern: "-canary$" },
+        // Invalid/oversized pattern should be safely ignored without crashing
+        { pattern: "[invalid-regex" },
+      ],
+      version_format_rules: [
+        { pattern: "^(gemini-(?:omni-)?)(\\d+)-(\\d+)(?=-|$)", replace: "$1$2.$3" },
+      ],
+      fallback_pricing: {
+        default: { input_per_1m_usd: 4.0, cached_ratio: 0.25, output_per_1m_usd: 16.0, tier: "medium" },
+        rules: [
+          { match_any: ["quantum"], input_per_1m_usd: 9.0, cached_ratio: 0.1, output_per_1m_usd: 45.0, tier: "very_high" },
+        ],
+      },
+    };
+
+    expect(
+      normalizeModelInfo("INTERNAL_DUMMY_01", modelsSnap.models, customRules).isPlaceholder,
+    ).toBe(true);
+    expect(
+      normalizeModelId("MODEL_NEW_INTERNAL_ENUM", modelsSnap.models, customRules),
+    ).toBe("gemini-4-carbon");
+
+    const info = normalizeModelInfo("gemini-4-hydrogen-fasttrack-xhigh-canary", modelsSnap.models, customRules);
+    expect(info.canonicalId).toBe("gemini-4-hydrogen");
+    expect(info.thinkingTier).toBe("xhigh");
+
+    const pricing = findModelPricing("gemini-5-quantum-alpha", modelsSnap.models, customRules);
+    expect(pricing).toEqual({
+      input: 9.0,
+      cachedInput: 0.9,
+      output: 45.0,
+      tier: "very_high",
+    });
   });
 });

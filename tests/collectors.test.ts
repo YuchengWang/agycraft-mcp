@@ -15,7 +15,15 @@ import {
   scanTranscriptActivity,
 } from "../src/collectors/transcript-meta.js";
 import { detectAuthContext } from "../src/collectors/auth-detector.js";
-import { getAgyBrainDir, getAgyHistoryPath } from "../src/paths.js";
+import {
+  collectCliLogSignals,
+  resolveAuthModeFromCliLogs,
+} from "../src/collectors/cli-log.js";
+import {
+  getAgyBrainDir,
+  getAgyCliLogDir,
+  getAgyHistoryPath,
+} from "../src/paths.js";
 
 describe("Collectors", () => {
   let tempDir: string;
@@ -358,10 +366,41 @@ describe("Collectors", () => {
     );
 
     const mixed = await detectAuthContext({ homeDir: tempDir, env: {} });
-    expect(mixed.active_auth_mode).toBe("google_oauth");
+    // AGY gcp config takes precedence over global Gemini selectedType=oauth-personal
+    expect(mixed.active_auth_mode).toBe("gcp_adc");
     expect(mixed.detected_modes).toEqual(["google_oauth", "gcp_adc"]);
     expect(mixed.has_mixed_auth).toBe(true);
     expect(mixed.isolation_note).toContain("Mixed auth contexts detected");
+
+    // Vertex env vars (CLAUDE_CODE_USE_VERTEX, ANTHROPIC_VERTEX_PROJECT_ID) activate gcp_adc
+    const vertexFlagCtx = await detectAuthContext({
+      homeDir: tempDir,
+      env: { CLAUDE_CODE_USE_VERTEX: "1" },
+    });
+    expect(vertexFlagCtx.active_auth_mode).toBe("gcp_adc");
+    expect(vertexFlagCtx.detected_modes).toContain("gcp_adc");
+
+    const vertexTrueCtx = await detectAuthContext({
+      homeDir: tempDir,
+      env: { CLAUDE_CODE_USE_VERTEX: "true", ANTHROPIC_VERTEX_PROJECT_ID: "secret-vertex-proj" },
+    });
+    expect(vertexTrueCtx.active_auth_mode).toBe("gcp_adc");
+    expect(JSON.stringify(vertexTrueCtx)).not.toContain("secret-vertex-proj");
+
+    // Explicit GOOGLE_API_KEY / GEMINI_API_KEY overrides Vertex & AGY GCP config
+    const apiKeyOverride = await detectAuthContext({
+      homeDir: tempDir,
+      env: { GOOGLE_API_KEY: "secret-google-api-key", CLAUDE_CODE_USE_VERTEX: "1" },
+    });
+    expect(apiKeyOverride.active_auth_mode).toBe("api_key");
+    expect(apiKeyOverride.detected_modes).toEqual(["google_oauth", "gcp_adc", "api_key"]);
+    expect(apiKeyOverride.has_mixed_auth).toBe(true);
+    expect(JSON.stringify(apiKeyOverride)).not.toContain("secret-google-api-key");
+
+    // Without AGY gcp config, selectedType=oauth-personal still wins over adc file
+    await writeFile(join(agyDir, "settings.json"), JSON.stringify({}), "utf8");
+    const oauthSelected = await detectAuthContext({ homeDir: tempDir, env: {} });
+    expect(oauthSelected.active_auth_mode).toBe("google_oauth");
   });
 
   it("parses AGY USER_INPUT, PLANNER_RESPONSE, USER_EXPLICIT, and tool_calls arrays without reading prompts/args", () => {
@@ -396,5 +435,203 @@ describe("Collectors", () => {
     expect(meta.consecutive_failure_tool_type).toBe("run_command");
     expect(JSON.stringify(meta)).not.toContain("SECRET_PROMPT");
     expect(JSON.stringify(meta)).not.toContain("/secret/a");
+  });
+
+  it("attributes CHECKPOINT and model-missing token events to lastSeenModel or session dominantModel", async () => {
+    const brainDir = join(tempDir, "brain");
+    const sessDir = join(brainDir, "sess-ckpt", ".system_generated", "logs");
+    await mkdir(sessDir, { recursive: true });
+    const nowMs = Date.parse("2026-12-01T12:00:00.000Z");
+
+    await writeFile(
+      join(sessDir, "transcript.jsonl"),
+      [
+        // Early CHECKPOINT before any model seen -> falls back to dominantModel (gemini-4-neon)
+        JSON.stringify({
+          type: "CHECKPOINT",
+          step_index: 1,
+          timestamp: "2026-12-01T11:00:00.000Z",
+          usage: { input_tokens: 200, cache_read_tokens: 10000, output_tokens: 150 },
+        }),
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 2,
+          timestamp: "2026-12-01T11:05:00.000Z",
+          model: "gemini-4-hydrogen",
+          usage: { input_tokens: 500, output_tokens: 100 },
+        }),
+        // Mid CHECKPOINT after gemini-4-hydrogen -> inherits forward lastSeenModel
+        JSON.stringify({
+          type: "CHECKPOINT",
+          step_index: 3,
+          timestamp: "2026-12-01T11:10:00.000Z",
+          usage: { input_tokens: 100, cache_read_tokens: 20000, output_tokens: 200 },
+        }),
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 4,
+          timestamp: "2026-12-01T11:15:00.000Z",
+          model: "gemini-4-neon",
+          usage: { input_tokens: 600, output_tokens: 120 },
+        }),
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 5,
+          timestamp: "2026-12-01T11:20:00.000Z",
+          model: "gemini-4-neon",
+          usage: { input_tokens: 700, output_tokens: 130 },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const collected = await collectTranscriptUsageRecords({
+      brainDir,
+      historyPath: null,
+      saltPath: join(tempDir, ".salt"),
+      nowMs,
+      authMode: "google_oauth",
+    });
+
+    expect(collected.records).toHaveLength(5);
+    expect(collected.records.some((r) => r.model === "unknown")).toBe(false);
+    expect(collected.records[0]?.model).toBe("gemini-4-neon");
+    expect(collected.records[2]?.model).toBe("gemini-4-hydrogen");
+  });
+
+  it("does not allow CHECKPOINT or MODEL_PLACEHOLDER_* events to pollute lastSeenModel", async () => {
+    const brainDir = join(tempDir, "brain-ph");
+    const sessDir = join(brainDir, "sess-ph", ".system_generated", "logs");
+    await mkdir(sessDir, { recursive: true });
+    const nowMs = Date.parse("2026-12-01T12:00:00.000Z");
+
+    await writeFile(
+      join(sessDir, "transcript.jsonl"),
+      [
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 1,
+          timestamp: "2026-12-01T11:00:00.000Z",
+          model: "claude-sonnet-4-5",
+          usage: { input_tokens: 400, output_tokens: 100 },
+        }),
+        JSON.stringify({
+          type: "CHECKPOINT",
+          step_index: 2,
+          timestamp: "2026-12-01T11:05:00.000Z",
+          model: "MODEL_PLACEHOLDER_M18",
+          usage: { input_tokens: 150, output_tokens: 50 },
+        }),
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 3,
+          timestamp: "2026-12-01T11:10:00.000Z",
+          model: "MODEL_PLACEHOLDER_M18",
+          usage: { input_tokens: 200, output_tokens: 60 },
+        }),
+        JSON.stringify({
+          type: "CHECKPOINT",
+          step_index: 4,
+          timestamp: "2026-12-01T11:15:00.000Z",
+          usage: { input_tokens: 100, output_tokens: 40 },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const collected = await collectTranscriptUsageRecords({
+      brainDir,
+      historyPath: null,
+      saltPath: join(tempDir, ".salt"),
+      nowMs,
+      authMode: "google_oauth",
+    });
+
+    expect(collected.records).toHaveLength(4);
+    expect(collected.records[0]?.model).toBe("claude-sonnet-4-5");
+    // CHECKPOINT carrying placeholder falls back to lastSeenModel (claude-sonnet-4-5)
+    expect(collected.records[1]?.model).toBe("claude-sonnet-4-5");
+    // Explicit placeholder on non-CHECKPOINT does not overwrite lastSeenModel
+    expect(collected.records[2]?.model).toBe("MODEL_PLACEHOLDER_M18");
+    expect(collected.records[3]?.model).toBe("claude-sonnet-4-5");
+  });
+
+  it("getAgyCliLogDir respects sandbox isolation and AGYCRAFT_CLI_LOG_DIR override", () => {
+    const prevConfig = process.env.AGYCRAFT_CONFIG_DIR;
+    const prevLog = process.env.AGYCRAFT_CLI_LOG_DIR;
+    try {
+      process.env.AGYCRAFT_CONFIG_DIR = tempDir;
+      delete process.env.AGYCRAFT_CLI_LOG_DIR;
+      expect(getAgyCliLogDir()).toBeNull();
+
+      process.env.AGYCRAFT_CLI_LOG_DIR = join(tempDir, "custom-logs");
+      expect(getAgyCliLogDir()).toBe(resolve(join(tempDir, "custom-logs")));
+    } finally {
+      if (prevConfig === undefined) delete process.env.AGYCRAFT_CONFIG_DIR;
+      else process.env.AGYCRAFT_CONFIG_DIR = prevConfig;
+      if (prevLog === undefined) delete process.env.AGYCRAFT_CLI_LOG_DIR;
+      else process.env.AGYCRAFT_CLI_LOG_DIR = prevLog;
+    }
+  });
+
+  it("collectCliLogSignals parses auth channel switches and llm_monitor.go calls with zero PII leakage", async () => {
+    const logDir = join(tempDir, "cli-logs");
+    await mkdir(logDir, { recursive: true });
+    const nowMs = Date.parse("2026-12-01T12:00:00.000Z");
+
+    await writeFile(
+      join(logDir, "cli-20261201.log"),
+      [
+        "2026-12-01T10:00:00.000Z INFO applyAuthResult: authMethod=consumer email=alice@secret-corp.com",
+        "2026-12-01T10:05:00.000Z INFO http_helpers: POST https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+        "2026-12-01T10:10:00.000Z INFO llm_monitor.go: Trajectory formatted, length: 4000",
+        "2026-12-01T10:10:01.000Z INFO llm_monitor.go: Calling LLM (model: MODEL_TIER_FLASH_LITE)",
+        "2026-12-01T10:10:02.000Z INFO llm_monitor.go: LLM response received, length: 400",
+        "2026-12-01T11:00:00.000Z INFO applyAuthResult: authMethod=gcp project=secret-gcp-project-999",
+        "2026-12-01T11:05:00.000Z INFO http_helpers: POST https://aiplatform.googleapis.com/v1/projects/secret-gcp-project-999/locations/us-central1/publishers/google/models/gemini-3.8-flash:generateContent",
+        "2026-12-01T11:10:00.000Z INFO llm_monitor.go: Trajectory formatted, length: 2000",
+        "2026-12-01T11:10:01.000Z INFO llm_monitor.go: Calling LLM (model: gemini-4-hydrogen-sonar)",
+        "2026-12-01T11:10:02.000Z INFO llm_monitor.go: LLM response received, length: 200",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const signals = await collectCliLogSignals({
+      cliLogDir: logDir,
+      saltPath: join(tempDir, ".salt"),
+      nowMs,
+      hasMixedAuth: true,
+    });
+
+    expect(signals.filesScanned).toBe(1);
+    expect(signals.authEvents.length).toBeGreaterThanOrEqual(4);
+    expect(signals.backgroundRecords).toHaveLength(2);
+
+    const first = signals.backgroundRecords[0]!;
+    expect(first.model).toBe("gemini-3.5-flash-lite");
+    expect(first.input_tokens).toBe(1000);
+    expect(first.output_tokens).toBe(100);
+    expect(first.auth_mode).toBe("google_oauth");
+    expect(first.data_quality).toBe("estimated_from_cli_log");
+
+    const second = signals.backgroundRecords[1]!;
+    expect(second.model).toBe("gemini-4-hydrogen");
+    expect(second.input_tokens).toBe(500);
+    expect(second.output_tokens).toBe(50);
+    expect(second.auth_mode).toBe("gcp_adc");
+    expect(second.data_quality).toBe("estimated_from_cli_log");
+
+    // Zero PII
+    const serialized = JSON.stringify(signals);
+    expect(serialized).not.toContain("alice@secret-corp.com");
+    expect(serialized).not.toContain("secret-gcp-project-999");
+
+    // Mixed auth without coverage falls back to unknown
+    expect(
+      resolveAuthModeFromCliLogs(signals.authEvents, Date.parse("2026-12-01T08:00:00.000Z"), {
+        fallbackAuthMode: "gcp_adc",
+        hasMixedAuth: true,
+      }),
+    ).toBe("unknown");
   });
 });

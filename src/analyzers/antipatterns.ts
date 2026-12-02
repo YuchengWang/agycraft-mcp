@@ -1,7 +1,17 @@
 import type { UsageRecord } from "../collectors/agy-hook.js";
+import {
+  ChannelRegistry,
+  loadBundledChannelRegistry,
+  type CompiledAuthChannel,
+} from "../collectors/channel-registry.js";
 import type { TranscriptStructuralMeta } from "../collectors/transcript-meta.js";
 import { formatBucketKey, normalizeTimezone } from "../storage/rollups.js";
-import type { AuthContext, AuthMode, ModelEntry } from "../types.js";
+import type {
+  AuthContext,
+  AuthMode,
+  ChannelsSnapshot,
+  ModelEntry,
+} from "../types.js";
 import { estimateTokenCosts } from "./token-window.js";
 
 export interface SavingRecommendation {
@@ -14,7 +24,9 @@ export interface SavingRecommendation {
     | "infinite_loop_warning"
     | "missing_geminiignore"
     | "low_kv_cache_efficiency"
-    | "peak_window_misalignment";
+    | "peak_window_misalignment"
+    | "burst_rpm_tpm_throttling"
+    | "background_spend_warning";
   title: string;
   evidence: string;
   action: string;
@@ -54,12 +66,14 @@ export interface SavingRecommendationsReport {
   window: "24h" | "7d";
   scope?: "global" | "project";
   project_hash?: string;
+  auth_mode_filter?: string;
   analyzed_records: number;
   recommendations: SavingRecommendation[];
   healthy: boolean;
   note?: string;
   behavior_summary: BehaviorSummary;
   executive_summary: string;
+  channel_reports?: Record<string, SavingRecommendationsReport>;
 }
 
 export interface HourlyDistributionBucket {
@@ -84,16 +98,49 @@ export function analyzeAntipatterns(
     models?: ModelEntry[];
     timezone?: string;
     authContext?: Pick<AuthContext, "active_auth_mode" | "has_mixed_auth">;
+    authMode?: AuthMode | "auto" | "all";
+    channels?: ChannelsSnapshot | ChannelRegistry;
     nowMs?: number;
   },
 ): SavingRecommendationsReport {
   const window = options?.window ?? "24h";
   const scope = options?.scope ?? "global";
   const nowMs = options?.nowMs ?? Date.now();
+  const registry =
+    options?.channels instanceof ChannelRegistry
+      ? options.channels
+      : options?.channels
+        ? ChannelRegistry.fromSnapshot(options.channels)
+        : loadBundledChannelRegistry();
+
+  const requestedAuthMode = options?.authMode;
+  const isSpecificAuthFilter = Boolean(
+    requestedAuthMode &&
+      requestedAuthMode !== "auto" &&
+      requestedAuthMode !== "all" &&
+      requestedAuthMode !== "unknown",
+  );
+  const resolvedFilterChannel = isSpecificAuthFilter && requestedAuthMode
+    ? registry.resolveChannelId(requestedAuthMode)
+    : undefined;
+
+  const activeChannelForPolicy: CompiledAuthChannel | undefined = resolvedFilterChannel
+    ? registry.getChannel(resolvedFilterChannel)
+    : options?.authContext?.active_auth_mode &&
+        options.authContext.active_auth_mode !== "unknown"
+      ? registry.getChannel(options.authContext.active_auth_mode)
+      : undefined;
+
   const cutoffMs = nowMs - (window === "24h" ? 86400_000 : 7 * 86400_000);
   const windowRecords = records.filter((r) => {
     const ts = Date.parse(r.ts);
-    return !Number.isNaN(ts) && ts >= cutoffMs;
+    if (Number.isNaN(ts) || ts < cutoffMs) {
+      return false;
+    }
+    if (resolvedFilterChannel) {
+      return registry.matchesChannel(r.auth_mode, resolvedFilterChannel);
+    }
+    return true;
   });
   const filtered =
     scope === "project"
@@ -210,13 +257,21 @@ export function analyzeAntipatterns(
     totalHeavyOutput > 15_000 &&
     (totalHeavyInput === 0 || totalHeavyOutput / Math.max(1, totalHeavyInput) >= 0.15)
   ) {
+    const policy = activeChannelForPolicy?.definition.quota_reset_policy;
+    const behaviors = activeChannelForPolicy?.definition.recommended_behaviors;
+    const multiplierNote = policy?.thinking_bucket_multiplier
+      ? `billed at ${policy.thinking_bucket_multiplier} input rate in ${policy.window_type} buckets`
+      : policy
+        ? `billed under ${activeChannelForPolicy?.definition.billing_model} (${policy.window_type})`
+        : "billed at 4x–8x input rate in shared 5h/7d buckets";
     recs.push({
       id: "thinking_downgrade",
       severity: "medium",
       category: "thinking_downgrade",
       title: "High Thinking/output token burn on flagship models",
-      evidence: `${totalHeavyOutput.toLocaleString()} output/thinking tokens on heavy models (billed at 4x–8x input rate in shared 5h/7d buckets).`,
+      evidence: `${totalHeavyOutput.toLocaleString()} output/thinking tokens on heavy models (${multiplierNote}).`,
       action:
+        behaviors?.thinking_guidance ??
         "Lower Thinking level (e.g. Medium/Low) for boilerplate coding & log parsing, reserving High Thinking strictly for multi-file debugging or architecture.",
       estimated_savings_pct: "25–45%",
     });
@@ -263,13 +318,20 @@ export function analyzeAntipatterns(
     cacheHitRatePct < 30 &&
     (totalCacheRead > 0 || hasLongTurns)
   ) {
+    const policy = activeChannelForPolicy?.definition.quota_reset_policy;
+    const behaviors = activeChannelForPolicy?.definition.recommended_behaviors;
+    const discountNote =
+      policy?.supports_kv_cache_discount && policy.kv_cache_discount_rate
+        ? ` (${policy.kv_cache_discount_rate} KV cache discount applies)`
+        : "";
     recs.push({
       id: "low_kv_cache_efficiency",
       severity: "medium",
       category: "low_kv_cache_efficiency",
-      title: "Low KV cache hit efficiency",
+      title: `Low KV cache hit efficiency${discountNote}`,
       evidence: `KV cache hit rate is ${Math.round(cacheHitRatePct * 10) / 10}% (${totalCacheRead.toLocaleString()} cached / ${totalInputWithCache.toLocaleString()} total input tokens).`,
       action:
+        behaviors?.kv_cache_guidance ??
         "Keep system instructions, tool schemas, and file prefixes stable across turns to maximize implicit KV cache hits instead of re-paying full uncached input rates.",
       estimated_savings_pct: "20–50% on input cost",
     });
@@ -334,15 +396,50 @@ export function analyzeAntipatterns(
     const top3Tokens = sortedTokens.slice(0, 3).reduce((s, t) => s + t, 0);
     const top3SharePct = Math.round((top3Tokens / totalHourlyTokens) * 1000) / 10;
     if (top3SharePct >= 70) {
+      const policy = activeChannelForPolicy?.definition.quota_reset_policy;
+      const behaviors = activeChannelForPolicy?.definition.recommended_behaviors;
+      const isRollingBucket = !policy || policy.window_type === "rolling_5h_7d";
+      if (isRollingBucket) {
+        recs.push({
+          id: "peak_window_misalignment",
+          severity: "medium",
+          category: "peak_window_misalignment",
+          title: "Peak window concentration causing 429 rate limits",
+          evidence: `${top3SharePct}% of token volume was concentrated into 3 peak hours, triggering ${total429} 429/RESOURCE_EXHAUSTED error(s).`,
+          action:
+            behaviors?.throttling_guidance ??
+            "Stagger heavy batch runs across 5h rolling windows and align daily quota resets with PT midnight (America/Los_Angeles 00:00) to avoid burst exhaustion.",
+          estimated_savings_pct: "15–30% fewer 429 retries",
+        });
+      } else {
+        recs.push({
+          id: "burst_rpm_tpm_throttling",
+          severity: "medium",
+          category: "burst_rpm_tpm_throttling",
+          title: `Burst RPM/TPM concentration causing 429 throttling (${activeChannelForPolicy.definition.display_name})`,
+          evidence: `${top3SharePct}% of token volume was concentrated into 3 peak hours, triggering ${total429} 429/RESOURCE_EXHAUSTED error(s) under ${policy.window_type}.`,
+          action: behaviors?.throttling_guidance ?? "Spread concurrent requests across regions or upgrade RPM/TPM quota.",
+          estimated_savings_pct: "15–30% fewer 429 retries",
+        });
+      }
+    }
+  }
+
+  // 8. Background call spend warning (policy-driven: only when background_call_billed === true)
+  if (activeChannelForPolicy?.definition.quota_reset_policy.background_call_billed) {
+    const bgRecords = filtered.filter((r) => r.data_quality === "estimated_from_cli_log");
+    const bgTokens = bgRecords.reduce((s, r) => s + r.input_tokens + r.output_tokens, 0);
+    if (bgRecords.length >= 3 || bgTokens >= 10_000) {
       recs.push({
-        id: "peak_window_misalignment",
+        id: "background_spend_warning",
         severity: "medium",
-        category: "peak_window_misalignment",
-        title: "Peak window concentration causing 429 rate limits",
-        evidence: `${top3SharePct}% of token volume was concentrated into 3 peak hours, triggering ${total429} 429/RESOURCE_EXHAUSTED error(s).`,
+        category: "background_spend_warning",
+        title: `Background monitor / checkpoint calls billed on ${activeChannelForPolicy.definition.display_name}`,
+        evidence: `Detected ${bgRecords.length} estimated background CLI monitor call(s) (${bgTokens.toLocaleString()} tokens) on a pay-as-you-go/metered channel.`,
         action:
-          "Stagger heavy batch runs across 5h rolling windows and align daily quota resets with PT midnight (America/Los_Angeles 00:00) to avoid burst exhaustion.",
-        estimated_savings_pct: "15–30% fewer 429 retries",
+          activeChannelForPolicy.definition.recommended_behaviors.background_spend_guidance ??
+          "Background lightweight calls incur real metered usage on this channel; avoid idle polling loops.",
+        estimated_savings_pct: "10–25% background spend",
       });
     }
   }
@@ -495,8 +592,11 @@ export function analyzeAntipatterns(
       : null;
 
   const roundedSavingsUsd = Math.round(estimatedCacheSavingsUsd * 10000) / 10000;
+  const effectiveAuthMode: AuthMode = resolvedFilterChannel
+    ? registry.toLegacyAuthMode(resolvedFilterChannel)
+    : (options?.authContext?.active_auth_mode ?? "unknown");
   const authSummary = {
-    active_auth_mode: options?.authContext?.active_auth_mode ?? "unknown",
+    active_auth_mode: effectiveAuthMode,
     has_mixed_auth: options?.authContext?.has_mixed_auth ?? false,
   };
 
@@ -512,6 +612,10 @@ export function analyzeAntipatterns(
     auth_context: authSummary,
   };
 
+  const isShadowBucket =
+    activeChannelForPolicy?.definition.quota_reset_policy.window_type === "rolling_5h_7d" ||
+    authSummary.active_auth_mode === "google_oauth";
+
   const executiveSummary = buildExecutiveSummary({
     window,
     scope,
@@ -521,10 +625,32 @@ export function analyzeAntipatterns(
     cacheHitRatePct: roundedCacheHitRatePct,
     estimatedCacheSavingsUsd: roundedSavingsUsd,
     projectShareOfGlobalPct,
-    activeAuthMode: authSummary.active_auth_mode,
+    isShadowBucket,
     recommendations: recs,
     hasMissingTelemetryNote: Boolean(note),
   });
+
+  // Multi-channel split reports when authMode is "all" or "auto" with >=2 distinct channels
+  let channelReports: Record<string, SavingRecommendationsReport> | undefined;
+  if (!isSpecificAuthFilter && (!requestedAuthMode || requestedAuthMode === "auto" || requestedAuthMode === "all")) {
+    const distinctChannelIds = new Set<string>();
+    for (const r of filtered) {
+      if (r.auth_mode && r.auth_mode !== "unknown") {
+        distinctChannelIds.add(registry.resolveChannelId(r.auth_mode));
+      }
+    }
+    if (distinctChannelIds.size >= 2 || (requestedAuthMode === "all" && distinctChannelIds.size >= 1)) {
+      channelReports = {};
+      for (const chId of distinctChannelIds) {
+        channelReports[chId] = analyzeAntipatterns(records, {
+          ...options,
+          authMode: chId,
+          channels: registry,
+          hourlyBuckets: undefined,
+        });
+      }
+    }
+  }
 
   return {
     window,
@@ -532,12 +658,14 @@ export function analyzeAntipatterns(
     ...(scope === "project" && options?.projectHash
       ? { project_hash: options.projectHash }
       : {}),
+    ...(requestedAuthMode ? { auth_mode_filter: requestedAuthMode } : {}),
     analyzed_records: filtered.length,
     recommendations: recs,
     healthy: recs.length === 0,
     ...(note ? { note } : {}),
     behavior_summary: behaviorSummary,
     executive_summary: executiveSummary,
+    ...(channelReports ? { channel_reports: channelReports } : {}),
   };
 }
 
@@ -550,7 +678,7 @@ function buildExecutiveSummary(params: {
   cacheHitRatePct: number;
   estimatedCacheSavingsUsd: number;
   projectShareOfGlobalPct: number | null;
-  activeAuthMode: AuthMode;
+  isShadowBucket: boolean;
   recommendations: SavingRecommendation[];
   hasMissingTelemetryNote: boolean;
 }): string {
@@ -563,7 +691,7 @@ function buildExecutiveSummary(params: {
     cacheHitRatePct,
     estimatedCacheSavingsUsd,
     projectShareOfGlobalPct,
-    activeAuthMode,
+    isShadowBucket,
     recommendations,
     hasMissingTelemetryNote,
   } = params;
@@ -576,10 +704,9 @@ function buildExecutiveSummary(params: {
     scope === "project" && projectShareOfGlobalPct !== null
       ? ` (${projectShareOfGlobalPct}% of global volume)`
       : "";
-  const costLabel =
-    activeAuthMode === "google_oauth"
-      ? `$${estimatedCacheSavingsUsd.toFixed(2)} API-equivalent shadow cost saved`
-      : `$${estimatedCacheSavingsUsd.toFixed(2)} saved`;
+  const costLabel = isShadowBucket
+    ? `$${estimatedCacheSavingsUsd.toFixed(2)} API-equivalent shadow cost saved`
+    : `$${estimatedCacheSavingsUsd.toFixed(2)} saved`;
   const usagePart = `${window} ${scope} summary: ${requests.toLocaleString()} requests totaling ${totalTokens.toLocaleString()} tokens${shareText}, averaging ${avgInputTokensPerRequest.toLocaleString()} input tokens/req with ${cacheHitRatePct}% KV cache hit rate (${costLabel}).`;
 
   if (recommendations.length === 0) {
