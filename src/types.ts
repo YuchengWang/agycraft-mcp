@@ -222,3 +222,12 @@ export interface SnapshotMap {
   status: StatusSnapshot;
   updates: UpdatesSnapshot;
 }
+
+export type AuthMode = "google_oauth" | "gcp_adc" | "api_key" | "unknown";
+
+export interface AuthContext {
+  active_auth_mode: AuthMode;
+  detected_modes: AuthMode[];
+  has_mixed_auth: boolean;
+  isolation_note: string;
+}

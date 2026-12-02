@@ -21,6 +21,10 @@ export function getCacheDir(): string {
   return join(getConfigDir(), "cache");
 }
 
+export function getRollupsDir(): string {
+  return join(getConfigDir(), "rollups");
+}
+
 export function getSaltFilePath(): string {
   return join(getConfigDir(), ".salt");
 }
@@ -33,12 +37,44 @@ export function getDefaultGeminiTelemetryPath(): string {
   return join(homedir(), ".gemini", "telemetry_stats.jsonl");
 }
 
-export function getAgyBrainDir(): string {
+const BRAIN_SCAN_DISABLED_VALUES = new Set(["none", "off", "false"]);
+
+export function isBrainScanDisabledValue(value: string): boolean {
+  return BRAIN_SCAN_DISABLED_VALUES.has(value.trim().toLowerCase());
+}
+
+export function getAgyBrainDir(): string | null {
   const override = process.env.AGYCRAFT_BRAIN_DIR;
   if (override && override.trim().length > 0) {
-    return resolve(override.trim());
+    const trimmed = override.trim();
+    if (isBrainScanDisabledValue(trimmed)) {
+      return null;
+    }
+    return resolve(trimmed);
+  }
+  const configOverride = process.env.AGYCRAFT_CONFIG_DIR;
+  if (configOverride && configOverride.trim().length > 0) {
+    // Sandbox isolation: skip scanning global AGY brain dir unless AGYCRAFT_BRAIN_DIR is explicitly set
+    return null;
   }
   return join(homedir(), ".gemini", "antigravity-cli", "brain");
+}
+
+export function getAgyHistoryPath(): string | null {
+  const override = process.env.AGYCRAFT_HISTORY_PATH;
+  if (override && override.trim().length > 0) {
+    const trimmed = override.trim();
+    if (isBrainScanDisabledValue(trimmed)) {
+      return null;
+    }
+    return resolve(trimmed);
+  }
+  const configOverride = process.env.AGYCRAFT_CONFIG_DIR;
+  if (configOverride && configOverride.trim().length > 0) {
+    // Sandbox isolation: skip scanning global AGY history.jsonl unless AGYCRAFT_HISTORY_PATH is explicitly set
+    return null;
+  }
+  return join(homedir(), ".gemini", "antigravity-cli", "history.jsonl");
 }
 
 export function getSnapshotsDir(): string {

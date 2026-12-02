@@ -84,8 +84,40 @@ export function buildSetupInstructions(): string {
     "   if token/model fields aren't emitted, whereas Gemini CLI OTel (step 2)",
     "   provides exact token/model metrics.",
     "",
-    "4. Verify & Clear Local Data Anytime:",
+    "4. (Optional) Project-Scoped Sandbox Isolation (zero global ~/.config/agycraft writes):",
+    "   Set AGYCRAFT_CONFIG_DIR to isolate usage.jsonl, .salt, and cache/ inside your repo/sandbox:",
+    "     export AGYCRAFT_CONFIG_DIR=./sandbox_repo/.agycraft",
+    "",
+    "   CLI one-liners:",
+    "     Gemini CLI (supports --scope project):",
+    "       gemini mcp add --scope project --env AGYCRAFT_CONFIG_DIR=./sandbox_repo/.agycraft agycraft npx -y agycraft-mcp",
+    "     Antigravity CLI:",
+    "       agy mcp add --env AGYCRAFT_CONFIG_DIR=./sandbox_repo/.agycraft agycraft npx -y agycraft-mcp",
+    "",
+    "   Example sandboxed settings.json / mcp_config.json:",
+    JSON.stringify(
+      {
+        mcpServers: {
+          agycraft: {
+            command: "npx",
+            args: ["-y", "agycraft-mcp"],
+            env: {
+              AGYCRAFT_CONFIG_DIR: "./sandbox_repo/.agycraft",
+            },
+          },
+        },
+        toolPermission: "proceed-in-sandbox",
+      },
+      null,
+      2,
+    ),
+    "   Note: \"toolPermission\": \"proceed-in-sandbox\" is an Antigravity top-level settings.json",
+    "   permission field (sibling to \"mcpServers\"). `agy mcp add` / `gemini mcp add` do not",
+    "   write this field automatically; add it manually at the top level if needed.",
+    "",
+    "5. Verify & Clear Local Data Anytime:",
     "   npx agycraft-mcp doctor",
+    "   npx agycraft-mcp preflight",
     "   npx agycraft-mcp clear-local-data",
   ].join("\n");
 }

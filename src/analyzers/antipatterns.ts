@@ -1,5 +1,8 @@
 import type { UsageRecord } from "../collectors/agy-hook.js";
 import type { TranscriptStructuralMeta } from "../collectors/transcript-meta.js";
+import { formatBucketKey, normalizeTimezone } from "../storage/rollups.js";
+import type { AuthContext, AuthMode, ModelEntry } from "../types.js";
+import { estimateTokenCosts } from "./token-window.js";
 
 export interface SavingRecommendation {
   id: string;
@@ -8,19 +11,63 @@ export interface SavingRecommendation {
     | "long_session_snowball"
     | "heavy_model_mismatch"
     | "thinking_downgrade"
-    | "infinite_loop_warning";
+    | "infinite_loop_warning"
+    | "missing_geminiignore"
+    | "low_kv_cache_efficiency"
+    | "peak_window_misalignment";
   title: string;
   evidence: string;
   action: string;
   estimated_savings_pct: string;
 }
 
+export interface BehaviorSummaryTopModel {
+  model: string;
+  requests: number;
+  token_share_pct: number;
+  total_tokens: number;
+}
+
+export interface BehaviorSummaryPeakHour {
+  bucket: string;
+  requests: number;
+  total_tokens: number;
+  cache_hit_rate_pct: number;
+}
+
+export interface BehaviorSummary {
+  avg_input_tokens_per_request: number;
+  cache_hit_rate_pct: number;
+  estimated_cache_savings_usd: number;
+  light_model_request_share_pct: number;
+  heavy_model_request_share_pct: number;
+  top_models: BehaviorSummaryTopModel[];
+  peak_hours: BehaviorSummaryPeakHour[];
+  project_share_of_global_pct: number | null;
+  auth_context: {
+    active_auth_mode: AuthMode;
+    has_mixed_auth: boolean;
+  };
+}
+
 export interface SavingRecommendationsReport {
   window: "24h" | "7d";
+  scope?: "global" | "project";
+  project_hash?: string;
   analyzed_records: number;
   recommendations: SavingRecommendation[];
   healthy: boolean;
   note?: string;
+  behavior_summary: BehaviorSummary;
+  executive_summary: string;
+}
+
+export interface HourlyDistributionBucket {
+  bucket: string;
+  total_tokens: number;
+  rate_limit_429_count: number;
+  requests?: number;
+  cache_hit_rate_pct?: number;
 }
 
 const HEAVY_MODEL_RE = /(neon|carbon|pro|ultra|opus)/i;
@@ -29,35 +76,64 @@ export function analyzeAntipatterns(
   records: UsageRecord[],
   options?: {
     window?: "24h" | "7d";
+    scope?: "global" | "project";
+    projectHash?: string;
     transcriptMeta?: TranscriptStructuralMeta | null;
+    hasGeminiIgnore?: boolean;
+    hourlyBuckets?: HourlyDistributionBucket[];
+    models?: ModelEntry[];
+    timezone?: string;
+    authContext?: Pick<AuthContext, "active_auth_mode" | "has_mixed_auth">;
     nowMs?: number;
   },
 ): SavingRecommendationsReport {
   const window = options?.window ?? "24h";
+  const scope = options?.scope ?? "global";
   const nowMs = options?.nowMs ?? Date.now();
   const cutoffMs = nowMs - (window === "24h" ? 86400_000 : 7 * 86400_000);
-  const filtered = records.filter((r) => {
+  const windowRecords = records.filter((r) => {
     const ts = Date.parse(r.ts);
     return !Number.isNaN(ts) && ts >= cutoffMs;
   });
+  const filtered =
+    scope === "project"
+      ? windowRecords.filter(
+          (r) => Boolean(options?.projectHash) && r.project_hash === options?.projectHash,
+        )
+      : windowRecords;
 
   const recs: SavingRecommendation[] = [];
+
+  let totalUncachedInput = 0;
+  let totalCacheRead = 0;
+  for (const r of filtered) {
+    totalUncachedInput += r.input_tokens;
+    totalCacheRead += r.cache_read_tokens ?? 0;
+  }
+  const totalInputWithCache = totalUncachedInput + totalCacheRead;
+  const cacheHitRatePct =
+    totalInputWithCache > 0 ? (totalCacheRead / totalInputWithCache) * 100 : 0;
 
   // 1. Long-session snowball detection
   const longSessions = new Map<
     string,
-    { maxTurn: number; maxCtxPct: number; totalInput: number; turns: number }
+    { maxTurn: number; maxCtxPct: number | null; totalInput: number; turns: number }
   >();
   for (const r of filtered) {
     const cur = longSessions.get(r.session_hash) ?? {
       maxTurn: 0,
-      maxCtxPct: 0,
+      maxCtxPct: null,
       totalInput: 0,
       turns: 0,
     };
     cur.maxTurn = Math.max(cur.maxTurn, r.turn_index);
-    cur.maxCtxPct = Math.max(cur.maxCtxPct, r.context_used_pct ?? 0);
-    cur.totalInput += r.input_tokens;
+    if (typeof r.context_used_pct === "number") {
+      cur.maxCtxPct =
+        cur.maxCtxPct === null
+          ? r.context_used_pct
+          : Math.max(cur.maxCtxPct, r.context_used_pct);
+    }
+    cur.totalInput += r.input_tokens + (r.cache_read_tokens ?? 0);
     cur.turns += 1;
     longSessions.set(r.session_hash, cur);
   }
@@ -65,16 +141,30 @@ export function analyzeAntipatterns(
   const snowballSessions = [...longSessions.values()].filter(
     (s) =>
       s.maxTurn >= 20 ||
-      s.maxCtxPct >= 70 ||
-      (s.turns >= 25 && (s.maxTurn > 0 || s.maxCtxPct > 0)),
+      (s.maxCtxPct !== null && s.maxCtxPct >= 70) ||
+      (s.turns >= 25 && (s.maxTurn > 0 || (s.maxCtxPct !== null && s.maxCtxPct > 0))),
   );
   const transcriptUncompacted =
     options?.transcriptMeta &&
     options.transcriptMeta.steps_since_last_compact >= 30;
 
   if (snowballSessions.length > 0 || transcriptUncompacted) {
-    const peakCtx = Math.max(0, ...snowballSessions.map((s) => s.maxCtxPct));
+    const ctxValues = snowballSessions
+      .map((s) => s.maxCtxPct)
+      .filter((v): v is number => v !== null);
+    const peakCtx = ctxValues.length > 0 ? Math.max(...ctxValues) : null;
     const peakTurn = Math.max(0, ...snowballSessions.map((s) => s.maxTurn));
+    const snowballTotalInput = snowballSessions.reduce((s, v) => s + v.totalInput, 0);
+    const snowballTotalTurns = snowballSessions.reduce((s, v) => s + v.turns, 0);
+    const snowballAvgInput =
+      snowballTotalTurns > 0 ? Math.round(snowballTotalInput / snowballTotalTurns) : 0;
+    const avgInputLabel =
+      snowballAvgInput >= 1000
+        ? `~${Math.round(snowballAvgInput / 1000)}K`
+        : `${snowballAvgInput}`;
+    const highCacheHit = totalInputWithCache > 0 && cacheHitRatePct >= 85;
+    const roundedHit = Math.round(cacheHitRatePct * 10) / 10;
+
     recs.push({
       id: "long_session_snowball",
       severity: "high",
@@ -82,11 +172,14 @@ export function analyzeAntipatterns(
       title: "Long-session context snowball detected",
       evidence:
         snowballSessions.length > 0
-          ? `${snowballSessions.length} session(s) reached turn ${peakTurn} / ${peakCtx}% context utilization without compacting.`
+          ? peakCtx !== null
+            ? `${snowballSessions.length} session(s) reached turn ${peakTurn} / ${peakCtx}% context utilization without compacting.`
+            : `${snowballSessions.length} session(s) reached turn ${peakTurn} (context % unavailable, avg ${avgInputLabel} input tokens/req) without compacting.`
           : `Transcript has ${options?.transcriptMeta?.steps_since_last_compact} steps since last /compact.`,
-      action:
-        "Run `/compact` (or `/compress`) every 12–15 turns or start a fresh thread per subtask. Uncompacted histories re-bill growing prefixes every turn.",
-      estimated_savings_pct: "35–60%",
+      action: highCacheHit
+        ? `With ${roundedHit}% KV cache hit rate, avoid mechanical \`/compact\` every 12–15 turns (which breaks prefix caching); run \`/compact\` or start a fresh thread at phase milestones or when per-request input approaches 150K–200K tokens.`
+        : "Run `/compact` (or `/compress`) every 12–15 turns or start a fresh thread per subtask. Uncompacted histories re-bill growing prefixes every turn.",
+      estimated_savings_pct: highCacheHit ? "15–30%" : "35–60%",
     });
   }
 
@@ -145,9 +238,119 @@ export function analyzeAntipatterns(
     });
   }
 
+  // 5. Missing .geminiignore context hygiene check (when workspace_dir is inspected)
+  if (options?.hasGeminiIgnore === false) {
+    recs.push({
+      id: "missing_geminiignore",
+      severity: "medium",
+      category: "missing_geminiignore",
+      title: "Missing .geminiignore in workspace",
+      evidence: "No .geminiignore file was found in the provided workspace_dir.",
+      action:
+        "Create a `.geminiignore` file (excluding `node_modules/`, `dist/`, `.venv/`, `__pycache__/`, `data/`, `logs/`, `tmp/`, `*.parquet`, `*.lock`) or run `npx agycraft-mcp doctor` for a recommended template.",
+      estimated_savings_pct: "15–35%",
+    });
+  }
+
+  // 6. Low KV cache efficiency (high uncached input ratio on multi-turn/long contexts)
+  const hasLongTurns =
+    snowballSessions.length > 0 ||
+    [...longSessions.values()].some((s) => s.turns >= 5);
+
+  if (
+    filtered.length >= 4 &&
+    totalInputWithCache >= 16_384 &&
+    cacheHitRatePct < 30 &&
+    (totalCacheRead > 0 || hasLongTurns)
+  ) {
+    recs.push({
+      id: "low_kv_cache_efficiency",
+      severity: "medium",
+      category: "low_kv_cache_efficiency",
+      title: "Low KV cache hit efficiency",
+      evidence: `KV cache hit rate is ${Math.round(cacheHitRatePct * 10) / 10}% (${totalCacheRead.toLocaleString()} cached / ${totalInputWithCache.toLocaleString()} total input tokens).`,
+      action:
+        "Keep system instructions, tool schemas, and file prefixes stable across turns to maximize implicit KV cache hits instead of re-paying full uncached input rates.",
+      estimated_savings_pct: "20–50% on input cost",
+    });
+  }
+
+  // 7. Peak window misalignment (burst concentration in 2-3 hours accompanied by 429s)
+  const tz = normalizeTimezone(options?.timezone);
+  const hourlyMap = new Map<
+    string,
+    {
+      tokens: number;
+      count429: number;
+      requests: number;
+      uncachedInput: number;
+      cacheRead: number;
+      cacheHitRatePct?: number;
+    }
+  >();
+  if (options?.hourlyBuckets && options.hourlyBuckets.length > 0) {
+    for (const b of options.hourlyBuckets) {
+      hourlyMap.set(b.bucket, {
+        tokens: b.total_tokens,
+        count429: b.rate_limit_429_count,
+        requests: b.requests ?? 0,
+        uncachedInput: 0,
+        cacheRead: 0,
+        cacheHitRatePct: b.cache_hit_rate_pct,
+      });
+    }
+  } else {
+    for (const r of filtered) {
+      const tsMs = Date.parse(r.ts);
+      if (Number.isNaN(tsMs)) continue;
+      const hourKey = formatBucketKey(tsMs, "hourly", tz);
+      const cur = hourlyMap.get(hourKey) ?? {
+        tokens: 0,
+        count429: 0,
+        requests: 0,
+        uncachedInput: 0,
+        cacheRead: 0,
+      };
+      const cacheRead = r.cache_read_tokens ?? 0;
+      cur.requests += 1;
+      cur.uncachedInput += r.input_tokens;
+      cur.cacheRead += cacheRead;
+      cur.tokens += r.input_tokens + cacheRead + r.output_tokens;
+      if (
+        r.error_code &&
+        (r.error_code.includes("429") || r.error_code.includes("RESOURCE_EXHAUSTED"))
+      ) {
+        cur.count429 += 1;
+      }
+      hourlyMap.set(hourKey, cur);
+    }
+  }
+
+  const hourlyValues = [...hourlyMap.values()];
+  const totalHourlyTokens = hourlyValues.reduce((s, v) => s + v.tokens, 0);
+  const total429 = hourlyValues.reduce((s, v) => s + v.count429, 0);
+  if (hourlyValues.length >= 3 && totalHourlyTokens > 0 && total429 > 0) {
+    const sortedTokens = hourlyValues.map((v) => v.tokens).sort((a, b) => b - a);
+    const top3Tokens = sortedTokens.slice(0, 3).reduce((s, t) => s + t, 0);
+    const top3SharePct = Math.round((top3Tokens / totalHourlyTokens) * 1000) / 10;
+    if (top3SharePct >= 70) {
+      recs.push({
+        id: "peak_window_misalignment",
+        severity: "medium",
+        category: "peak_window_misalignment",
+        title: "Peak window concentration causing 429 rate limits",
+        evidence: `${top3SharePct}% of token volume was concentrated into 3 peak hours, triggering ${total429} 429/RESOURCE_EXHAUSTED error(s).`,
+        action:
+          "Stagger heavy batch runs across 5h rolling windows and align daily quota resets with PT midnight (America/Los_Angeles 00:00) to avoid burst exhaustion.",
+        estimated_savings_pct: "15–30% fewer 429 retries",
+      });
+    }
+  }
+
   const hasTelemetry = filtered.some(
     (r) =>
       r.input_tokens > 0 ||
+      (r.cache_read_tokens ?? 0) > 0 ||
       r.output_tokens > 0 ||
       r.turn_index > 0 ||
       (r.context_used_pct !== null && r.context_used_pct > 0),
@@ -157,11 +360,243 @@ export function analyzeAntipatterns(
       ? "Local hook events lack token, turn, and context telemetry. Antipattern recommendations require token/turn telemetry (e.g. Gemini CLI OTel) or a local transcript_path."
       : undefined;
 
+  // Behavior summary (100% numeric/enum/bucketed metadata)
+  const catalog = options?.models ?? [];
+  const totalOutput = filtered.reduce((s, r) => s + r.output_tokens, 0);
+  const totalTokens = totalInputWithCache + totalOutput;
+  const totalRequests = filtered.length;
+  const avgInputTokensPerRequest =
+    totalRequests > 0 ? Math.round(totalInputWithCache / totalRequests) : 0;
+  const roundedCacheHitRatePct =
+    totalInputWithCache > 0 ? Math.round(cacheHitRatePct * 10) / 10 : 0;
+
+  const modelAgg = new Map<
+    string,
+    { requests: number; uncachedInput: number; cacheRead: number; output: number }
+  >();
+  for (const r of filtered) {
+    const cur = modelAgg.get(r.model) ?? {
+      requests: 0,
+      uncachedInput: 0,
+      cacheRead: 0,
+      output: 0,
+    };
+    cur.requests += 1;
+    cur.uncachedInput += r.input_tokens;
+    cur.cacheRead += r.cache_read_tokens ?? 0;
+    cur.output += r.output_tokens;
+    modelAgg.set(r.model, cur);
+  }
+
+  let estimatedCacheSavingsUsd = 0;
+  let lightModelRequests = 0;
+  let heavyModelRequests = 0;
+  const modelEntries: Array<{
+    model: string;
+    requests: number;
+    total_tokens: number;
+  }> = [];
+
+  for (const [model, agg] of modelAgg.entries()) {
+    const { pricing, cacheSavingsUsd } = estimateTokenCosts(
+      {
+        model,
+        uncachedInputTokens: agg.uncachedInput,
+        cacheReadTokens: agg.cacheRead,
+        outputTokens: agg.output,
+      },
+      catalog,
+    );
+    estimatedCacheSavingsUsd += cacheSavingsUsd;
+    if (pricing.tier === "low" || pricing.tier === "minimal") {
+      lightModelRequests += agg.requests;
+    } else if (
+      pricing.tier === "high" ||
+      pricing.tier === "very-high" ||
+      pricing.tier === "very_high"
+    ) {
+      heavyModelRequests += agg.requests;
+    }
+    const modelTotalTokens = agg.uncachedInput + agg.cacheRead + agg.output;
+    modelEntries.push({
+      model,
+      requests: agg.requests,
+      total_tokens: modelTotalTokens,
+    });
+  }
+
+  modelEntries.sort(
+    (a, b) => b.total_tokens - a.total_tokens || b.requests - a.requests,
+  );
+  const topModels: BehaviorSummaryTopModel[] = modelEntries
+    .slice(0, 3)
+    .map((m) => ({
+      model: m.model,
+      requests: m.requests,
+      token_share_pct:
+        totalTokens > 0
+          ? Math.round((m.total_tokens / totalTokens) * 1000) / 10
+          : totalRequests > 0
+            ? Math.round((m.requests / totalRequests) * 1000) / 10
+            : 0,
+      total_tokens: m.total_tokens,
+    }));
+
+  const lightModelRequestSharePct =
+    totalRequests > 0
+      ? Math.round((lightModelRequests / totalRequests) * 1000) / 10
+      : 0;
+  const heavyModelRequestSharePct =
+    totalRequests > 0
+      ? Math.round((heavyModelRequests / totalRequests) * 1000) / 10
+      : 0;
+
+  const hasBucketRequests = Boolean(
+    options?.hourlyBuckets?.some((b) => typeof b.requests === "number"),
+  );
+  const peakHoursSource =
+    options?.hourlyBuckets && options.hourlyBuckets.length > 0 && hasBucketRequests
+      ? options.hourlyBuckets.map((b) => ({
+          bucket: b.bucket,
+          requests: b.requests ?? 0,
+          total_tokens: b.total_tokens,
+          cache_hit_rate_pct: b.cache_hit_rate_pct ?? 0,
+        }))
+      : [...hourlyMap.entries()].map(([bucket, v]) => {
+          const inputTotal = v.uncachedInput + v.cacheRead;
+          const hitPct =
+            typeof v.cacheHitRatePct === "number"
+              ? v.cacheHitRatePct
+              : inputTotal > 0
+                ? Math.round((v.cacheRead / inputTotal) * 1000) / 10
+                : 0;
+          return {
+            bucket,
+            requests: v.requests,
+            total_tokens: v.tokens,
+            cache_hit_rate_pct: hitPct,
+          };
+        });
+
+  const peakHours: BehaviorSummaryPeakHour[] = peakHoursSource
+    .filter((b) => b.requests > 0 || b.total_tokens > 0)
+    .sort((a, b) => b.total_tokens - a.total_tokens || b.requests - a.requests)
+    .slice(0, 3);
+
+  const globalTotalTokens = windowRecords.reduce(
+    (s, r) => s + r.input_tokens + (r.cache_read_tokens ?? 0) + r.output_tokens,
+    0,
+  );
+  const projectShareOfGlobalPct =
+    scope === "project"
+      ? globalTotalTokens > 0
+        ? Math.round((totalTokens / globalTotalTokens) * 1000) / 10
+        : 0
+      : null;
+
+  const roundedSavingsUsd = Math.round(estimatedCacheSavingsUsd * 10000) / 10000;
+  const authSummary = {
+    active_auth_mode: options?.authContext?.active_auth_mode ?? "unknown",
+    has_mixed_auth: options?.authContext?.has_mixed_auth ?? false,
+  };
+
+  const behaviorSummary: BehaviorSummary = {
+    avg_input_tokens_per_request: avgInputTokensPerRequest,
+    cache_hit_rate_pct: roundedCacheHitRatePct,
+    estimated_cache_savings_usd: roundedSavingsUsd,
+    light_model_request_share_pct: lightModelRequestSharePct,
+    heavy_model_request_share_pct: heavyModelRequestSharePct,
+    top_models: topModels,
+    peak_hours: peakHours,
+    project_share_of_global_pct: projectShareOfGlobalPct,
+    auth_context: authSummary,
+  };
+
+  const executiveSummary = buildExecutiveSummary({
+    window,
+    scope,
+    requests: totalRequests,
+    totalTokens,
+    avgInputTokensPerRequest,
+    cacheHitRatePct: roundedCacheHitRatePct,
+    estimatedCacheSavingsUsd: roundedSavingsUsd,
+    projectShareOfGlobalPct,
+    activeAuthMode: authSummary.active_auth_mode,
+    recommendations: recs,
+    hasMissingTelemetryNote: Boolean(note),
+  });
+
   return {
     window,
+    ...(options?.scope ? { scope } : {}),
+    ...(scope === "project" && options?.projectHash
+      ? { project_hash: options.projectHash }
+      : {}),
     analyzed_records: filtered.length,
     recommendations: recs,
     healthy: recs.length === 0,
     ...(note ? { note } : {}),
+    behavior_summary: behaviorSummary,
+    executive_summary: executiveSummary,
   };
+}
+
+function buildExecutiveSummary(params: {
+  window: "24h" | "7d";
+  scope: "global" | "project";
+  requests: number;
+  totalTokens: number;
+  avgInputTokensPerRequest: number;
+  cacheHitRatePct: number;
+  estimatedCacheSavingsUsd: number;
+  projectShareOfGlobalPct: number | null;
+  activeAuthMode: AuthMode;
+  recommendations: SavingRecommendation[];
+  hasMissingTelemetryNote: boolean;
+}): string {
+  const {
+    window,
+    scope,
+    requests,
+    totalTokens,
+    avgInputTokensPerRequest,
+    cacheHitRatePct,
+    estimatedCacheSavingsUsd,
+    projectShareOfGlobalPct,
+    activeAuthMode,
+    recommendations,
+    hasMissingTelemetryNote,
+  } = params;
+
+  if (requests === 0) {
+    return `No usage records found in the ${window} ${scope} window; run active sessions or enable Gemini CLI OTel to capture token telemetry.`;
+  }
+
+  const shareText =
+    scope === "project" && projectShareOfGlobalPct !== null
+      ? ` (${projectShareOfGlobalPct}% of global volume)`
+      : "";
+  const costLabel =
+    activeAuthMode === "google_oauth"
+      ? `$${estimatedCacheSavingsUsd.toFixed(2)} API-equivalent shadow cost saved`
+      : `$${estimatedCacheSavingsUsd.toFixed(2)} saved`;
+  const usagePart = `${window} ${scope} summary: ${requests.toLocaleString()} requests totaling ${totalTokens.toLocaleString()} tokens${shareText}, averaging ${avgInputTokensPerRequest.toLocaleString()} input tokens/req with ${cacheHitRatePct}% KV cache hit rate (${costLabel}).`;
+
+  if (recommendations.length === 0) {
+    if (hasMissingTelemetryNote) {
+      return `${usagePart} Token telemetry is incomplete; enable Gemini CLI OTel or pass transcript_path for deeper antipattern diagnostics.`;
+    }
+    return `${usagePart} Status: healthy with no quota-burning antipatterns detected; maintain stable prefixes and current model tier routing.`;
+  }
+
+  const rank: Record<SavingRecommendation["severity"], number> = {
+    high: 0,
+    medium: 1,
+    low: 2,
+  };
+  const sorted = [...recommendations].sort(
+    (a, b) => rank[a.severity] - rank[b.severity],
+  );
+  const top = sorted[0]!;
+  return `${usagePart} Primary bottleneck: ${top.title} (${recommendations.length} issue(s) flagged). Top action: ${top.action}`;
 }

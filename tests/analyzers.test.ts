@@ -42,6 +42,7 @@ describe("Analyzers", () => {
     expect(res.record_count).toBe(3);
     expect(res.total_input_tokens).toBe(15000);
     expect(res.total_output_tokens).toBe(6000);
+    expect(res.below_kv_cache_threshold_requests).toBe(2);
     expect(res.thinking_cost_estimate.output_cost_share_pct).toBeGreaterThan(50);
   });
 
@@ -55,6 +56,7 @@ describe("Analyzers", () => {
     expect(res.record_count).toBe(2);
     expect(res.total_tokens).toBe(0);
     expect(res.data_mode).toBe("hook_events_without_tokens");
+    expect(res.below_kv_cache_threshold_requests).toBe(0);
     expect(res.usage_note).toContain("without token or model fields");
   });
 
@@ -116,6 +118,58 @@ describe("Analyzers", () => {
     expect(report.note).toContain("transcript_path");
   });
 
+  it("omits 0% context utilization when context_used_pct is null and tailors snowball guidance for high KV cache hit rates", () => {
+    const highCacheRecords: UsageRecord[] = Array.from({ length: 25 }, (_, i) =>
+      makeRecord({
+        ts: new Date(nowMs - i * 60_000).toISOString(),
+        model: "gemini-4-hydrogen-medium",
+        input_tokens: 6000,
+        cache_read_tokens: 174_000,
+        output_tokens: 400,
+        turn_index: 50 + i,
+        context_used_pct: null,
+      }),
+    );
+
+    const highCacheReport = analyzeAntipatterns(highCacheRecords, {
+      window: "24h",
+      authContext: { active_auth_mode: "google_oauth", has_mixed_auth: false },
+      nowMs,
+    });
+    const snowballHigh = highCacheReport.recommendations.find(
+      (r) => r.category === "long_session_snowball",
+    );
+    expect(snowballHigh).toBeDefined();
+    expect(snowballHigh?.evidence).not.toContain("0% context utilization");
+    expect(snowballHigh?.evidence).toContain("context % unavailable");
+    expect(snowballHigh?.evidence).toContain("~180K input tokens/req");
+    expect(snowballHigh?.action).toContain("150K–200K");
+    expect(snowballHigh?.action).toContain("avoid mechanical `/compact`");
+    expect(snowballHigh?.estimated_savings_pct).toBe("15–30%");
+    expect(highCacheReport.executive_summary).toContain("API-equivalent shadow cost saved");
+
+    const lowCacheRecords: UsageRecord[] = Array.from({ length: 25 }, (_, i) =>
+      makeRecord({
+        ts: new Date(nowMs - i * 60_000).toISOString(),
+        model: "gemini-4-hydrogen-medium",
+        input_tokens: 20_000,
+        cache_read_tokens: 0,
+        output_tokens: 400,
+        turn_index: 25 + i,
+        context_used_pct: null,
+      }),
+    );
+    const lowCacheReport = analyzeAntipatterns(lowCacheRecords, {
+      window: "24h",
+      nowMs,
+    });
+    const snowballLow = lowCacheReport.recommendations.find(
+      (r) => r.category === "long_session_snowball",
+    );
+    expect(snowballLow?.estimated_savings_pct).toBe("35–60%");
+    expect(snowballLow?.action).toContain("every 12–15 turns");
+  });
+
   it("diagnoses all 5 fault domains plus Structured Output and Function Calling", () => {
     const cases = [
       { text: "HTTP 429 RESOURCE_EXHAUSTED limit: 0", expectedDomain: "quota" },
@@ -172,6 +226,14 @@ describe("Analyzers", () => {
     expect(unknown.matched).toBe(false);
     expect(unknown.diagnosis_id).toBe("unclassified");
     expect(unknown.domain).toBe("unknown");
+
+    const bigQuerySchemaErr = diagnoseError({
+      errorText: "400 INVALID_ARGUMENT: Provided Schema does not match Table",
+      diagnosisEntries: diagSnap.entries,
+      nowMs,
+    });
+    expect(bigQuerySchemaErr.matched).toBe(false);
+    expect(bigQuerySchemaErr.diagnosis_id).toBe("unclassified");
   });
 
   it("distinguishes 429 false exhaustion desync from real cap using local 5h usage", () => {
@@ -209,5 +271,488 @@ describe("Analyzers", () => {
     expect(cd.rolling_7d.remaining_seconds).toBe(6 * 86400);
     expect(cd.rolling_7d.is_local_estimate).toBe(true);
     expect(cd.rolling_7d.estimate_note).toContain("official remaining quota percentages");
+  });
+
+  it("matches MCP -32000, UNABLE_TO_VERIFY_LEAF_SIGNATURE, and spaced function call/response parts", () => {
+    const diagSnap = JSON.parse(
+      readFileSync(join(process.cwd(), "snapshots/diagnosis.json"), "utf8"),
+    ) as DiagnosisSnapshot;
+
+    const newCases = [
+      {
+        text: "MCP error -32000: Connection closed",
+        expectedDomain: "mcp",
+        expectedId: "agy-mcp-disconnected",
+      },
+      {
+        text: "FetchError: request to https://generativelanguage.googleapis.com failed, reason: UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+        expectedDomain: "network",
+        expectedId: "agy-ssl-proxy",
+      },
+      {
+        text: "400 INVALID_ARGUMENT: Please ensure that the number of function response parts is equal to the number of function call parts",
+        expectedDomain: "protocol",
+        expectedId: "google-function-calling-state",
+      },
+    ];
+
+    for (const c of newCases) {
+      const res = diagnoseError({
+        errorText: c.text,
+        diagnosisEntries: diagSnap.entries,
+        nowMs,
+      });
+      expect(res.matched).toBe(true);
+      expect(res.domain).toBe(c.expectedDomain);
+      expect(res.diagnosis_id).toBe(c.expectedId);
+    }
+
+    const bigQuerySchemaErr = diagnoseError({
+      errorText: "400 INVALID_ARGUMENT: Provided Schema does not match Table",
+      diagnosisEntries: diagSnap.entries,
+      nowMs,
+    });
+    expect(bigQuerySchemaErr.matched).toBe(false);
+    expect(bigQuerySchemaErr.diagnosis_id).toBe("unclassified");
+  });
+
+  it("detects missing .geminiignore when hasGeminiIgnore is false", () => {
+    const report = analyzeAntipatterns([], {
+      window: "24h",
+      hasGeminiIgnore: false,
+      nowMs,
+    });
+    expect(report.healthy).toBe(false);
+    expect(report.recommendations.map((r) => r.category)).toContain("missing_geminiignore");
+  });
+
+  it("filters analyzeTokenWindow by scope (global vs project), auth_mode, and reports unattributed exclusions", () => {
+    const records: UsageRecord[] = [
+      makeRecord({
+        session_hash: "sess_proj_a",
+        project_hash: "aaaa11112222",
+        auth_mode: "google_oauth",
+        input_tokens: 10000,
+        output_tokens: 1000,
+      }),
+      makeRecord({
+        session_hash: "sess_proj_b",
+        project_hash: "bbbb33334444",
+        auth_mode: "gcp_adc",
+        input_tokens: 5000,
+        output_tokens: 500,
+      }),
+      makeRecord({
+        session_hash: "sess_subagent",
+        project_hash: null,
+        auth_mode: "google_oauth",
+        input_tokens: 2000,
+        output_tokens: 200,
+      }),
+    ];
+
+    const globalRes = analyzeTokenWindow(records, { window: "5h", nowMs, scope: "global" });
+    expect(globalRes.scope).toBe("global");
+    expect(globalRes.record_count).toBe(3);
+    expect(globalRes.total_input_tokens).toBe(17000);
+
+    const projectRes = analyzeTokenWindow(records, {
+      window: "5h",
+      nowMs,
+      scope: "project",
+      projectHash: "aaaa11112222",
+    });
+    expect(projectRes.scope).toBe("project");
+    expect(projectRes.project_hash).toBe("aaaa11112222");
+    expect(projectRes.record_count).toBe(1);
+    expect(projectRes.total_input_tokens).toBe(10000);
+    expect(projectRes.unattributed_sessions_excluded).toBe(1);
+    expect(projectRes.unattributed_sessions_note).toContain("excluded from project scope");
+
+    const adcOnly = analyzeTokenWindow(records, {
+      window: "5h",
+      nowMs,
+      authMode: "gcp_adc",
+    });
+    expect(adcOnly.auth_mode_filter).toBe("gcp_adc");
+    expect(adcOnly.record_count).toBe(1);
+    expect(adcOnly.total_input_tokens).toBe(5000);
+  });
+
+  it("splits KV cache tokens, avoids false cold-start on high-cache-hit requests, and supports 30d/all windows", () => {
+    const nowMs = Date.parse("2026-12-15T12:00:00Z");
+    const records: UsageRecord[] = [
+      // High cache-hit request: small uncached (500) + large cache_read (15000) -> NOT cold start
+      makeRecord({
+        ts: "2026-12-15T11:00:00Z",
+        model: "gemini-4-hydrogen-medium",
+        input_tokens: 500,
+        cache_read_tokens: 15000,
+        output_tokens: 400,
+      }),
+      // True cold start: total input 1200 < 4096 and cache_read === 0
+      makeRecord({
+        ts: "2026-12-15T11:30:00Z",
+        model: "gemini-4-hydrogen-medium",
+        input_tokens: 1200,
+        cache_read_tokens: 0,
+        output_tokens: 200,
+      }),
+      // 20 days ago -> included in 30d and all, excluded in 7d
+      makeRecord({
+        ts: "2026-11-25T11:00:00Z",
+        model: "gemini-3.8-flash",
+        input_tokens: 6000,
+        cache_read_tokens: 6000,
+        output_tokens: 300,
+      }),
+    ];
+
+    const res5h = analyzeTokenWindow(records, {
+      window: "5h",
+      activeAuthMode: "google_oauth",
+      nowMs,
+    });
+    expect(res5h.record_count).toBe(2);
+    expect(res5h.total_uncached_input_tokens).toBe(1700);
+    expect(res5h.total_cache_read_tokens).toBe(15000);
+    expect(res5h.total_input_tokens).toBe(16700);
+    expect(res5h.total_tokens).toBe(16700 + 600);
+    expect(res5h.cache_hit_rate_pct).toBe(89.8);
+    expect(res5h.below_kv_cache_threshold_requests).toBe(1);
+    expect(res5h.thinking_cost_estimate.estimated_cache_savings_usd).toBeGreaterThan(0);
+    expect(res5h.thinking_cost_estimate.note).toContain("API-equivalent shadow cost");
+
+    const res30d = analyzeTokenWindow(records, { window: "30d", nowMs });
+    expect(res30d.record_count).toBe(3);
+
+    const resAll = analyzeTokenWindow(records, { window: "all", nowMs });
+    expect(resAll.record_count).toBe(3);
+  });
+
+  it("detects low_kv_cache_efficiency, peak_window_misalignment, and filters antipatterns by project scope", () => {
+    const nowMs = Date.parse("2026-12-15T12:00:00Z");
+    const records: UsageRecord[] = [
+      makeRecord({
+        ts: "2026-12-15T08:10:00Z",
+        session_hash: "s1",
+        project_hash: "proj11112222",
+        input_tokens: 10000,
+        cache_read_tokens: 1000,
+        output_tokens: 300,
+        turn_index: 1,
+        error_code: "429",
+      }),
+      makeRecord({
+        ts: "2026-12-15T08:20:00Z",
+        session_hash: "s1",
+        project_hash: "proj11112222",
+        input_tokens: 12000,
+        cache_read_tokens: 1000,
+        output_tokens: 300,
+        turn_index: 3,
+      }),
+      makeRecord({
+        ts: "2026-12-15T08:30:00Z",
+        session_hash: "s1",
+        project_hash: "proj11112222",
+        input_tokens: 14000,
+        cache_read_tokens: 1000,
+        output_tokens: 300,
+        turn_index: 5,
+      }),
+      makeRecord({
+        ts: "2026-12-15T09:10:00Z",
+        session_hash: "s1",
+        project_hash: "proj11112222",
+        input_tokens: 16000,
+        cache_read_tokens: 1000,
+        output_tokens: 300,
+        turn_index: 6,
+      }),
+      makeRecord({
+        ts: "2026-12-15T10:10:00Z",
+        session_hash: "s1",
+        project_hash: "proj11112222",
+        input_tokens: 8000,
+        cache_read_tokens: 500,
+        output_tokens: 200,
+        turn_index: 7,
+      }),
+      makeRecord({
+        ts: "2026-12-15T11:10:00Z",
+        session_hash: "s2",
+        project_hash: "other9999888",
+        input_tokens: 2000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+      }),
+    ];
+
+    const report = analyzeAntipatterns(records, {
+      window: "24h",
+      scope: "project",
+      projectHash: "proj11112222",
+      nowMs,
+      hourlyBuckets: [
+        { bucket: "2026-12-15T08:00:00Z", total_tokens: 40000, rate_limit_429_count: 1 },
+        { bucket: "2026-12-15T09:00:00Z", total_tokens: 17300, rate_limit_429_count: 0 },
+        { bucket: "2026-12-15T10:00:00Z", total_tokens: 8700, rate_limit_429_count: 0 },
+        { bucket: "2026-12-15T02:00:00Z", total_tokens: 1000, rate_limit_429_count: 0 },
+      ],
+    });
+
+    expect(report.scope).toBe("project");
+    expect(report.analyzed_records).toBe(5);
+    const categories = report.recommendations.map((r) => r.category);
+    expect(categories).toContain("low_kv_cache_efficiency");
+    expect(categories).toContain("peak_window_misalignment");
+  });
+
+  it("excludes external GCP data-plane 403 errors (BigQuery/GCS) from google-403-auth-mismatch while keeping Gemini/AGY 403 auth matches", () => {
+    const snapshot = JSON.parse(
+      readFileSync(join(process.cwd(), "snapshots/diagnosis.json"), "utf8"),
+    ) as DiagnosisSnapshot;
+
+    const bqErr = diagnoseError({
+      errorText:
+        "Access Denied: BigQuery BigQuery: Permission denied while getting Drive credentials for dataset analytics_prod (403 Forbidden) [PERMISSION_DENIED]",
+      diagnosisEntries: snapshot.entries,
+    });
+    expect(bqErr.matched).toBe(false);
+    expect(bqErr.diagnosis_id).toBe("unclassified");
+    expect(bqErr.confidence).toBe("low");
+
+    const gcsErr = diagnoseError({
+      errorText:
+        "403 Permission Denied: storage.objects.get denied on gs://my-data-bucket/export.parquet",
+      diagnosisEntries: snapshot.entries,
+    });
+    expect(gcsErr.matched).toBe(false);
+    expect(gcsErr.diagnosis_id).toBe("unclassified");
+
+    const geminiAuthErr = diagnoseError({
+      errorText:
+        "403 Permission Denied: cloudaicompanion.googleapis.com denied — ACCESS_TOKEN_TYPE_UNSUPPORTED for Gemini CLI",
+      diagnosisEntries: snapshot.entries,
+    });
+    expect(geminiAuthErr.matched).toBe(true);
+    expect(geminiAuthErr.diagnosis_id).toBe("google-403-auth-mismatch");
+    expect(geminiAuthErr.confidence).toBe("high");
+
+    const vertexErr = diagnoseError({
+      errorText:
+        "403 PERMISSION_DENIED: aiplatform.googleapis.com API_KEY_INVALID for project",
+      diagnosisEntries: snapshot.entries,
+    });
+    expect(vertexErr.matched).toBe(true);
+    expect(vertexErr.diagnosis_id).toBe("google-403-auth-mismatch");
+  });
+
+  it("matches gcp-vertex-api-disabled ahead of generic 403-auth-mismatch", () => {
+    const snapshot = JSON.parse(
+      readFileSync(join(process.cwd(), "snapshots/diagnosis.json"), "utf8"),
+    ) as DiagnosisSnapshot;
+
+    const apiDisabled = diagnoseError({
+      errorText:
+        "403 PERMISSION_DENIED: Vertex AI API has not been used in project 123456 before or it is disabled (SERVICE_DISABLED) on aiplatform.googleapis.com",
+      diagnosisEntries: snapshot.entries,
+    });
+    expect(apiDisabled.matched).toBe(true);
+    expect(apiDisabled.diagnosis_id).toBe("gcp-vertex-api-disabled");
+    expect(apiDisabled.domain).toBe("auth");
+    expect(apiDisabled.confidence).toBe("high");
+    expect(
+      apiDisabled.commands.some((c) =>
+        c.command.includes("gcloud services enable aiplatform.googleapis.com"),
+      ),
+    ).toBe(true);
+
+    const companionDisabled = diagnoseError({
+      errorText:
+        "403 PERMISSION_DENIED: cloudaicompanion.googleapis.com has not been used in project demo-proj before or it is disabled.",
+      diagnosisEntries: snapshot.entries,
+    });
+    expect(companionDisabled.matched).toBe(true);
+    expect(companionDisabled.diagnosis_id).toBe("gcp-vertex-api-disabled");
+  });
+
+  it("matches gcp-adc-expired ahead of generic 403-auth-mismatch", () => {
+    const snapshot = JSON.parse(
+      readFileSync(join(process.cwd(), "snapshots/diagnosis.json"), "utf8"),
+    ) as DiagnosisSnapshot;
+
+    const adcExpired = diagnoseError({
+      errorText:
+        "403 PERMISSION_DENIED: Getting metadata from plugin failed with error: invalid_grant (reauth related error) - Refreshing credentials failed; run gcloud auth application-default login",
+      diagnosisEntries: snapshot.entries,
+    });
+    expect(adcExpired.matched).toBe(true);
+    expect(adcExpired.diagnosis_id).toBe("gcp-adc-expired");
+    expect(adcExpired.domain).toBe("auth");
+    expect(adcExpired.confidence).toBe("high");
+    expect(
+      adcExpired.commands.some((c) =>
+        c.command.includes("gcloud auth application-default login"),
+      ),
+    ).toBe(true);
+  });
+
+  it("matches gcp-vertex-iam-or-location ahead of generic 403-auth-mismatch", () => {
+    const snapshot = JSON.parse(
+      readFileSync(join(process.cwd(), "snapshots/diagnosis.json"), "utf8"),
+    ) as DiagnosisSnapshot;
+
+    const iamOrLocation = diagnoseError({
+      errorText:
+        "403 PERMISSION_DENIED: Permission 'aiplatform.endpoints.predict' denied on resource (roles/aiplatform.user required) or Publisher Model not found in location us-east9",
+      diagnosisEntries: snapshot.entries,
+    });
+    expect(iamOrLocation.matched).toBe(true);
+    expect(iamOrLocation.diagnosis_id).toBe("gcp-vertex-iam-or-location");
+    expect(iamOrLocation.domain).toBe("auth");
+    expect(iamOrLocation.confidence).toBe("high");
+  });
+
+  it("matches gcp-vpc-sc-blocked ahead of generic 403-auth-mismatch and keeps BigQuery/cloudaicompanion regressions", () => {
+    const snapshot = JSON.parse(
+      readFileSync(join(process.cwd(), "snapshots/diagnosis.json"), "utf8"),
+    ) as DiagnosisSnapshot;
+
+    const vpcSc = diagnoseError({
+      errorText:
+        "403 PERMISSION_DENIED: Request is prohibited by organization's policy. vpcServiceControlsUniqueIdentifier: abc123xyz (VPC Service Controls)",
+      diagnosisEntries: snapshot.entries,
+    });
+    expect(vpcSc.matched).toBe(true);
+    expect(vpcSc.diagnosis_id).toBe("gcp-vpc-sc-blocked");
+    expect(vpcSc.domain).toBe("network");
+    expect(vpcSc.confidence).toBe("high");
+
+    // Regression: BigQuery 403 remains unclassified; generic cloudaicompanion 403 still hits google-403-auth-mismatch
+    const bqRegression = diagnoseError({
+      errorText:
+        "Access Denied: BigQuery BigQuery: Permission denied for table prod.events (403 Forbidden) [PERMISSION_DENIED]",
+      diagnosisEntries: snapshot.entries,
+    });
+    expect(bqRegression.matched).toBe(false);
+    expect(bqRegression.diagnosis_id).toBe("unclassified");
+
+    const genericCloudaicompanion = diagnoseError({
+      errorText:
+        "403 Permission Denied: cloudaicompanion.googleapis.com denied — ACCESS_TOKEN_TYPE_UNSUPPORTED",
+      diagnosisEntries: snapshot.entries,
+    });
+    expect(genericCloudaicompanion.matched).toBe(true);
+    expect(genericCloudaicompanion.diagnosis_id).toBe("google-403-auth-mismatch");
+  });
+
+  it("computes behavior_summary, project_share_of_global_pct, timezone-aware peak_hours, and executive_summary", () => {
+    const nowMs = Date.parse("2026-12-15T12:00:00Z");
+    const records: UsageRecord[] = [
+      // Project A: 2 flash (low) + 1 neon (high) across 4 distinct UTC hours
+      makeRecord({
+        ts: "2026-12-15T01:15:00Z", // Asia/Shanghai 09:00
+        model: "gemini-3.8-flash",
+        project_hash: "projA1111222",
+        input_tokens: 2000,
+        cache_read_tokens: 6000,
+        output_tokens: 500,
+      }),
+      makeRecord({
+        ts: "2026-12-15T02:20:00Z", // Asia/Shanghai 10:00
+        model: "gemini-3.8-flash",
+        project_hash: "projA1111222",
+        input_tokens: 1000,
+        cache_read_tokens: 3000,
+        output_tokens: 300,
+      }),
+      makeRecord({
+        ts: "2026-12-15T03:30:00Z", // Asia/Shanghai 11:00
+        model: "gemini-4-neon-high",
+        project_hash: "projA1111222",
+        input_tokens: 4000,
+        cache_read_tokens: 4000,
+        output_tokens: 1000,
+      }),
+      makeRecord({
+        ts: "2026-12-15T04:10:00Z", // Asia/Shanghai 12:00 (lowest)
+        model: "custom-medium-model",
+        project_hash: "projA1111222",
+        input_tokens: 500,
+        cache_read_tokens: 500,
+        output_tokens: 100,
+      }),
+      // Project B: 10000 tokens in same window
+      makeRecord({
+        ts: "2026-12-15T05:00:00Z",
+        model: "gemini-4-neon-high",
+        project_hash: "projB9999888",
+        input_tokens: 8000,
+        cache_read_tokens: 0,
+        output_tokens: 2000,
+      }),
+    ];
+
+    const globalReport = analyzeAntipatterns(records, {
+      window: "7d",
+      scope: "global",
+      timezone: "Asia/Shanghai",
+      authContext: { active_auth_mode: "google_oauth", has_mixed_auth: true },
+      nowMs,
+    });
+
+    expect(globalReport.behavior_summary.project_share_of_global_pct).toBeNull();
+    expect(globalReport.behavior_summary.auth_context).toEqual({
+      active_auth_mode: "google_oauth",
+      has_mixed_auth: true,
+    });
+    expect(globalReport.behavior_summary.top_models.length).toBe(3);
+    expect(globalReport.behavior_summary.top_models[0]).toHaveProperty("token_share_pct");
+    expect(globalReport.behavior_summary.top_models[0]).not.toHaveProperty("share_pct");
+    expect(globalReport.behavior_summary.peak_hours.length).toBe(3);
+    // Asia/Shanghai (+8): 05:00Z -> 13:00, 03:30Z -> 11:00, 01:15Z -> 09:00
+    expect(globalReport.behavior_summary.peak_hours.map((p) => p.bucket)).toEqual([
+      "2026-12-15T13:00:00",
+      "2026-12-15T11:00:00",
+      "2026-12-15T09:00:00",
+    ]);
+    expect(globalReport.executive_summary).toContain("7d global summary:");
+    expect(globalReport.executive_summary).toContain("KV cache hit rate");
+
+    const projectReport = analyzeAntipatterns(records, {
+      window: "7d",
+      scope: "project",
+      projectHash: "projA1111222",
+      timezone: "Asia/Shanghai",
+      authContext: { active_auth_mode: "google_oauth", has_mixed_auth: false },
+      nowMs,
+    });
+
+    // projA total = (2000+6000+500) + (1000+3000+300) + (4000+4000+1000) + (500+500+100) = 22900
+    // global total = 22900 + 10000 = 32900 -> 69.6%
+    expect(projectReport.behavior_summary.project_share_of_global_pct).toBe(69.6);
+    expect(projectReport.behavior_summary.avg_input_tokens_per_request).toBe(
+      Math.round(21000 / 4),
+    );
+    expect(projectReport.behavior_summary.cache_hit_rate_pct).toBe(64.3);
+    expect(projectReport.behavior_summary.estimated_cache_savings_usd).toBeGreaterThan(0);
+    expect(projectReport.behavior_summary.light_model_request_share_pct).toBe(50);
+    expect(projectReport.behavior_summary.heavy_model_request_share_pct).toBe(25);
+    expect(projectReport.behavior_summary.peak_hours.map((p) => p.bucket)).toEqual([
+      "2026-12-15T11:00:00",
+      "2026-12-15T09:00:00",
+      "2026-12-15T10:00:00",
+    ]);
+    expect(projectReport.behavior_summary.peak_hours[0]).toEqual({
+      bucket: "2026-12-15T11:00:00",
+      requests: 1,
+      total_tokens: 9000,
+      cache_hit_rate_pct: 50,
+    });
+    expect(projectReport.healthy).toBe(true);
+    expect(projectReport.executive_summary).toContain("69.6% of global volume");
+    expect(projectReport.executive_summary).toContain("Status: healthy");
   });
 });

@@ -1,5 +1,10 @@
 import { rm } from "node:fs/promises";
-import { getCacheDir, getSaltFilePath, getUsageLogPath } from "../paths.js";
+import {
+  getCacheDir,
+  getRollupsDir,
+  getSaltFilePath,
+  getUsageLogPath,
+} from "../paths.js";
 import { resetSaltCache } from "../collectors/agy-hook.js";
 
 export interface ClearLocalDataResult {
@@ -7,15 +12,17 @@ export interface ClearLocalDataResult {
 }
 
 /**
- * Safely deletes local usage.jsonl, cache directory, and local salt file.
+ * Safely deletes local usage.jsonl, cache directory, rollups directory, and local salt file.
  */
 export async function clearLocalData(options?: {
   usageLogPath?: string;
   cacheDir?: string;
+  rollupsDir?: string;
   saltPath?: string;
 }): Promise<ClearLocalDataResult> {
   const usageLogPath = options?.usageLogPath ?? getUsageLogPath();
   const cacheDir = options?.cacheDir ?? getCacheDir();
+  const rollupsDir = options?.rollupsDir ?? getRollupsDir();
   const saltPath = options?.saltPath ?? getSaltFilePath();
 
   const removed: string[] = [];
@@ -29,11 +36,13 @@ export async function clearLocalData(options?: {
     }
   }
 
-  try {
-    await rm(cacheDir, { recursive: true, force: true });
-    removed.push(cacheDir);
-  } catch {
-    // ignore if already absent
+  for (const dir of [cacheDir, rollupsDir]) {
+    try {
+      await rm(dir, { recursive: true, force: true });
+      removed.push(dir);
+    } catch {
+      // ignore if already absent
+    }
   }
 
   resetSaltCache();

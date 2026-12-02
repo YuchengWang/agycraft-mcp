@@ -55,6 +55,7 @@ export const GIT_SAFETY_GUARDRAIL_SNIPPET = `# Git Safety Guardrail (add to AGEN
 - Always run \`git status\` and \`git diff --stat\` before committing or staging changes.`;
 
 export const GEMINIIGNORE_TEMPLATE = `# Recommended .geminiignore to prevent context bloat & 504 timeouts
+# JS/TS & Web
 node_modules/
 dist/
 build/
@@ -67,9 +68,23 @@ pnpm-lock.yaml
 yarn.lock
 *.min.js
 *.map
+
+# Python & Data Engineering
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+data/
+logs/
+tmp/
 *.parquet
 *.sqlite
 *.db
+*.log
+
+# VCS
 .git/
 `;
 
@@ -239,19 +254,21 @@ export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> 
   const env = options?.env ?? process.env;
   const checks: DoctorCheckItem[] = [];
 
-  // 1. Node.js version check
+  // 1. Node.js version check (Node 20+ supported, Node 22+ LTS recommended)
   const nodeVersion = process.version;
   const major = Number(nodeVersion.replace(/^v/, "").split(".")[0] ?? "0");
   checks.push({
     id: "node_version",
     category: "runtime",
-    severity: major >= 22 ? "ok" : "warn",
+    severity: major >= 20 ? "ok" : "warn",
     title: `Node.js ${nodeVersion}`,
     detail:
       major >= 22
         ? "Node 22+ runtime detected."
-        : "Node 22+ is recommended for agycraft-mcp and Gemini CLI.",
-    fix_hint: major >= 22 ? undefined : "Upgrade Node.js to v22 LTS or newer.",
+        : major >= 20
+          ? "Node 20+ runtime supported (Node 22+ LTS recommended for latest Gemini CLI)."
+          : "Node.js >= 20.0.0 is required for agycraft-mcp (Node 22+ LTS recommended).",
+    fix_hint: major >= 20 ? undefined : "Upgrade Node.js to v20 LTS or v22 LTS.",
   });
 
   // 2. AGY & Gemini CLI binary presence
@@ -267,7 +284,7 @@ export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> 
       title: geminiVer ? `Gemini CLI detected (${geminiVer})` : "Gemini CLI not found on PATH",
       detail: geminiVer
         ? "Gemini CLI binary is reachable."
-        : "Optional: install with `npm i -g @google/gemini-cli` if you use Gemini CLI.",
+        : "Optional (Enterprise / paid API key workflows only; personal tier sunset Jun 2026 — use Antigravity CLI `agy` for personal workflows): install with `npm i -g @google/gemini-cli`.",
     });
     checks.push({
       id: "agy_cli_version",

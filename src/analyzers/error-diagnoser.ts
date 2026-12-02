@@ -34,6 +34,26 @@ interface PatternRule {
   fallback: DiagnosisEntry;
 }
 
+const EXTERNAL_GCP_DATA_PLANE_403_RE =
+  /\bbigquery\b|Access\s+Denied:\s*BigQuery|bigquery\.tables\.|BigQuery\s+job\s+failed|Access\s+Denied:\s*(?:Table|Dataset)|\b(?:dataset|table)\b.*\b(?:permission|denied|403|not\s+found)\b|gs:\/\/|storage\.objects\.|pubsub\.topics\.|compute\.instances\./i;
+
+const MODEL_AUTH_CONFLICT_RE =
+  /cloudaicompanion|generativelanguage|aiplatform|gemini|antigravity|ACCESS_TOKEN_TYPE_UNSUPPORTED|API_KEY_INVALID|GEMINI_API_KEY|GOOGLE_CLOUD_PROJECT/i;
+
+function isExternalGcpDataPlane403(text: string): boolean {
+  return (
+    EXTERNAL_GCP_DATA_PLANE_403_RE.test(text) &&
+    !MODEL_AUTH_CONFLICT_RE.test(text)
+  );
+}
+
+const SPECIFIC_GCP_RULE_IDS = new Set([
+  "gcp-vertex-api-disabled",
+  "gcp-adc-expired",
+  "gcp-vertex-iam-or-location",
+  "gcp-vpc-sc-blocked",
+]);
+
 const BUILTIN_RULES: PatternRule[] = [
   {
     id: "weekly-cap",
@@ -99,6 +119,191 @@ const BUILTIN_RULES: PatternRule[] = [
         "Do NOT rotate multiple personal API keys to bypass free-tier limits.",
       ],
       deep_link: "https://modelcraft.dev/fix/quota/429-desync",
+    },
+  },
+  {
+    id: "gcp-vertex-api-disabled",
+    domain: "auth",
+    regex:
+      /\bSERVICE_DISABLED\b|aiplatform\.googleapis\.com.*(?:has\s+not\s+been\s+used|disabled)|cloudaicompanion\.googleapis\.com.*(?:has\s+not\s+been\s+used|disabled)|Vertex\s+AI\s+API\s+has\s+not\s+been\s+used/i,
+    fallback: {
+      id: "gcp-vertex-api-disabled",
+      slug: "gcp-vertex-api-disabled",
+      provider: "google",
+      route_provider: "google",
+      domain: "auth",
+      title: "GCP Vertex AI / Companion API Disabled (SERVICE_DISABLED)",
+      severity: "high",
+      products: ["agy", "cli", "api"],
+      error_codes: ["403", "PERMISSION_DENIED", "SERVICE_DISABLED"],
+      error_patterns: [
+        "SERVICE_DISABLED",
+        "aiplatform.googleapis.com",
+        "cloudaicompanion.googleapis.com",
+        "Vertex AI API has not been used",
+      ],
+      root_cause:
+        "The target GCP project does not have the Vertex AI API (`aiplatform.googleapis.com`) or Gemini Code Assist API (`cloudaicompanion.googleapis.com`) enabled.",
+      steps: [
+        "Enable `aiplatform.googleapis.com` on your active `GOOGLE_CLOUD_PROJECT`.",
+        "If using Gemini CLI / Code Assist enterprise seats, also enable `cloudaicompanion.googleapis.com` as needed.",
+        "Wait 1-2 minutes for GCP service enablement propagation, then retry.",
+      ],
+      commands: [
+        {
+          label: "Enable Vertex AI API",
+          os: "all",
+          command:
+            "gcloud services enable aiplatform.googleapis.com --project=${GOOGLE_CLOUD_PROJECT:-your-gcp-project-id}",
+        },
+        {
+          label: "Enable Gemini Code Assist API (if needed)",
+          os: "all",
+          command:
+            "gcloud services enable cloudaicompanion.googleapis.com --project=${GOOGLE_CLOUD_PROJECT:-your-gcp-project-id}",
+        },
+      ],
+      verify_command:
+        "gcloud services list --enabled --filter=\"config.name:(aiplatform.googleapis.com OR cloudaicompanion.googleapis.com)\"",
+      dont_dos: [
+        "Do NOT switch to an unrelated personal API key to work around a disabled project API.",
+      ],
+      deep_link: "https://modelcraft.dev/fix/auth/gcp-vertex-api-disabled",
+    },
+  },
+  {
+    id: "gcp-adc-expired",
+    domain: "auth",
+    regex:
+      /\binvalid_grant\b|reauth\s+related\s+error|Refreshing\s+credentials\s+failed|Getting\s+metadata\s+from\s+plugin\s+failed|application-default\s+login/i,
+    fallback: {
+      id: "gcp-adc-expired",
+      slug: "gcp-adc-expired",
+      provider: "google",
+      route_provider: "google",
+      domain: "auth",
+      title: "GCP Application Default Credentials (ADC) Expired / Reauth Required",
+      severity: "high",
+      products: ["agy", "cli", "api"],
+      error_codes: ["401", "403", "UNAUTHENTICATED", "invalid_grant"],
+      error_patterns: [
+        "invalid_grant",
+        "reauth related error",
+        "Refreshing credentials failed",
+        "Getting metadata from plugin failed",
+        "application-default login",
+      ],
+      root_cause:
+        "Local Google Application Default Credentials (ADC) or OAuth refresh token has expired, been revoked, or `GOOGLE_APPLICATION_CREDENTIALS` points to an invalid/stale credential file.",
+      steps: [
+        "Re-authenticate Application Default Credentials via `gcloud auth application-default login`.",
+        "Check whether `GOOGLE_APPLICATION_CREDENTIALS` is set to a stale or deleted file path (without printing secret contents).",
+      ],
+      commands: [
+        {
+          label: "Refresh Application Default Credentials",
+          os: "all",
+          command: "gcloud auth application-default login",
+        },
+        {
+          label: "Check GOOGLE_APPLICATION_CREDENTIALS path existence",
+          os: "unix",
+          command: "test -n \"$GOOGLE_APPLICATION_CREDENTIALS\" && ls -l \"$GOOGLE_APPLICATION_CREDENTIALS\" || echo \"unset\"",
+        },
+      ],
+      verify_command: "gcloud auth application-default print-access-token >/dev/null && echo OK",
+      dont_dos: [
+        "Do NOT read, print, or paste raw service account JSON keys or OAuth refresh tokens.",
+      ],
+      deep_link: "https://modelcraft.dev/fix/auth/gcp-adc-expired",
+    },
+  },
+  {
+    id: "gcp-vertex-iam-or-location",
+    domain: "auth",
+    regex:
+      /roles\/aiplatform\.user|aiplatform\.endpoints\.predict|not\s+found\s+in\s+location|Publisher\s+Model.*(?:not\s+found|permission)/i,
+    fallback: {
+      id: "gcp-vertex-iam-or-location",
+      slug: "gcp-vertex-iam-or-location",
+      provider: "google",
+      route_provider: "google",
+      domain: "auth",
+      title: "Vertex AI IAM Role (roles/aiplatform.user) or Location Mismatch",
+      severity: "high",
+      products: ["agy", "cli", "api"],
+      error_codes: ["403", "404", "PERMISSION_DENIED", "NOT_FOUND"],
+      error_patterns: [
+        "roles/aiplatform.user",
+        "aiplatform.endpoints.predict",
+        "not found in location",
+        "Publisher Model",
+      ],
+      root_cause:
+        "The active GCP principal lacks `roles/aiplatform.user` (which includes `aiplatform.endpoints.predict`), or `GOOGLE_CLOUD_LOCATION` points to a region where the requested Publisher Model is unavailable.",
+      steps: [
+        "Verify `GOOGLE_CLOUD_LOCATION` matches a supported region for the target model (e.g. `us-central1` or `global`).",
+        "Confirm your user or service account has `roles/aiplatform.user` (including `aiplatform.endpoints.predict`) on the target project.",
+      ],
+      commands: [
+        {
+          label: "Set supported Vertex AI location",
+          os: "unix",
+          command: "export GOOGLE_CLOUD_LOCATION=us-central1",
+        },
+        {
+          label: "Inspect project IAM policy for active account",
+          os: "all",
+          command:
+            "gcloud projects get-iam-policy ${GOOGLE_CLOUD_PROJECT:-your-gcp-project-id} --flatten=\"bindings[].members\" --format=\"table(bindings.role,bindings.members)\"",
+        },
+      ],
+      verify_command: "echo \"GOOGLE_CLOUD_LOCATION=${GOOGLE_CLOUD_LOCATION:-unset}\"",
+      dont_dos: [
+        "Do NOT grant `roles/owner` when `roles/aiplatform.user` is sufficient.",
+      ],
+      deep_link: "https://modelcraft.dev/fix/auth/gcp-vertex-iam-or-location",
+    },
+  },
+  {
+    id: "gcp-vpc-sc-blocked",
+    domain: "network",
+    regex:
+      /VPC\s+Service\s+Controls|prohibited\s+by\s+organization(?:'s)?\s+policy|vpcServiceControlsUniqueIdentifier|Request\s+is\s+prohibited\s+by\s+organization/i,
+    fallback: {
+      id: "gcp-vpc-sc-blocked",
+      slug: "gcp-vpc-sc-blocked",
+      provider: "google",
+      route_provider: "google",
+      domain: "network",
+      title: "Blocked by GCP VPC Service Controls / Organization Policy",
+      severity: "high",
+      products: ["agy", "cli", "api"],
+      error_codes: ["403", "PERMISSION_DENIED", "VPC_SERVICE_CONTROLS"],
+      error_patterns: [
+        "VPC Service Controls",
+        "prohibited by organization's policy",
+        "vpcServiceControlsUniqueIdentifier",
+        "Request is prohibited by organization",
+      ],
+      root_cause:
+        "The request was blocked at the enterprise GCP VPC Service Controls perimeter or organization policy boundary.",
+      steps: [
+        "Record the `vpcServiceControlsUniqueIdentifier` (if present) from the error payload.",
+        "Contact your GCP security/network administrator to review VPC-SC ingress/egress rules, or run from an authorized corporate network/perimeter.",
+      ],
+      commands: [
+        {
+          label: "Verify active gcloud account and project",
+          os: "all",
+          command: "gcloud config list --format=\"table(core.account,core.project)\"",
+        },
+      ],
+      verify_command: "gcloud config get-value project",
+      dont_dos: [
+        "Do NOT attempt to bypass corporate VPC Service Controls with unapproved proxies or personal projects.",
+      ],
+      deep_link: "https://modelcraft.dev/fix/network/gcp-vpc-sc-blocked",
     },
   },
   {
@@ -174,7 +379,7 @@ const BUILTIN_RULES: PatternRule[] = [
     id: "mcp-disconnected",
     domain: "mcp",
     regex:
-      /MCP.*Disconnected|EADDRINUSE|httpUrl|streamable.*http|gemini\s+trust|transport.*closed|ENOENT.*npx/i,
+      /MCP.*Disconnected|MCP\s*(?:error\s*)?-32000|-32000\s*:\s*Connection\s+closed|MCP.*Connection\s+closed|EADDRINUSE|httpUrl|streamable.*http|gemini\s+trust|transport.*closed|ENOENT.*npx/i,
     fallback: {
       id: "mcp-disconnected",
       slug: "mcp-disconnected",
@@ -210,7 +415,7 @@ const BUILTIN_RULES: PatternRule[] = [
     id: "ssl-proxy",
     domain: "network",
     regex:
-      /UNABLE_TO_GET_ISSUER_CERT_LOCALLY|SELF_SIGNED_CERT_IN_CHAIN|CERT_HAS_EXPIRED|ECONNRESET|ETIMEDOUT|ECONNREFUSED/i,
+      /UNABLE_TO_GET_ISSUER_CERT_LOCALLY|UNABLE_TO_VERIFY_LEAF_SIGNATURE|SELF_SIGNED_CERT_IN_CHAIN|CERT_HAS_EXPIRED|ECONNRESET|ETIMEDOUT|ECONNREFUSED/i,
     fallback: {
       id: "ssl-proxy",
       slug: "ssl-proxy",
@@ -244,7 +449,7 @@ const BUILTIN_RULES: PatternRule[] = [
     id: "function-calling-state",
     domain: "protocol",
     regex:
-      /thought_signature|function_call|function_response|FunctionCall|MALFORMED_FUNCTION_CALL|INVALID_ARGUMENT.*turn|tool_call_id/i,
+      /thought_signature|function[\s_]+call|function[\s_]+response|FunctionCall|MALFORMED_FUNCTION_CALL|INVALID_ARGUMENT.*turn|tool_call_id/i,
     fallback: {
       id: "function-calling-state",
       slug: "function-calling-state",
@@ -277,7 +482,7 @@ const BUILTIN_RULES: PatternRule[] = [
     id: "structured-output-schema",
     domain: "protocol",
     regex:
-      /response_schema|responseJsonSchema|nesting\s*depth|too\s*many\s*states|additionalProperties|INVALID_ARGUMENT.*schema/i,
+      /(?:response_schema|responseJsonSchema|nesting\s*depth|too\s*many\s*states|additionalProperties|constrained\s*decoding|INVALID_ARGUMENT.*(?:response_?schema|json\s*schema|nesting|states|\$ref))/i,
     fallback: {
       id: "structured-output-schema",
       slug: "structured-output-schema",
@@ -345,35 +550,73 @@ export function diagnoseError(options: {
     ) ??
       false);
 
+  const skip403AuthMismatch = isExternalGcpDataPlane403(text);
+
   // Match against built-in regex rules first for precision, then enrich from remote diagnosis entries
   let matchedRule: PatternRule | null = null;
   for (const rule of BUILTIN_RULES) {
+    if (skip403AuthMismatch && rule.id === "403-auth-mismatch") {
+      continue;
+    }
     if (rule.regex.test(text)) {
       matchedRule = rule;
       break;
     }
   }
 
+  const GENERIC_ERROR_CODES = new Set([
+    "400",
+    "401",
+    "403",
+    "404",
+    "500",
+    "502",
+    "503",
+    "504",
+    "invalid_argument",
+  ]);
+
+  const skipGeneric403 =
+    skip403AuthMismatch ||
+    (matchedRule !== null && SPECIFIC_GCP_RULE_IDS.has(matchedRule.id));
+
   let remoteMatch: DiagnosisEntry | null = null;
   let bestScore = 0;
   for (const entry of options.diagnosisEntries ?? []) {
+    if (
+      skipGeneric403 &&
+      (entry.id === "google-403-auth-mismatch" || entry.slug === "403-auth-mismatch")
+    ) {
+      continue;
+    }
     let score = 0;
+    let hasSpecificSignal = false;
     const codeSet = new Set((entry.error_codes ?? []).map((c) => c.toLowerCase()));
     for (const p of entry.error_patterns ?? []) {
       const lp = p.toLowerCase();
       if (lowerText.includes(lp)) {
-        score += codeSet.has(lp) ? 2 : 10;
+        if (codeSet.has(lp) || GENERIC_ERROR_CODES.has(lp)) {
+          score += 2;
+        } else {
+          score += 10;
+          hasSpecificSignal = true;
+        }
       }
     }
     for (const c of entry.error_codes ?? []) {
-      if (lowerText.includes(c.toLowerCase())) {
+      const lc = c.toLowerCase();
+      if (lowerText.includes(lc)) {
         score += 2;
+        if (!GENERIC_ERROR_CODES.has(lc)) {
+          hasSpecificSignal = true;
+        }
       }
     }
     if (matchedRule && (entry.id === matchedRule.id || entry.slug === matchedRule.id)) {
       score += 25;
+      hasSpecificSignal = true;
     }
-    if (score > bestScore) {
+    if (hasSpecificSignal && score > bestScore) {
       bestScore = score;
       remoteMatch = entry;
     }

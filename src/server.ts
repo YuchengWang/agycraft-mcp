@@ -1,10 +1,19 @@
+import { access } from "node:fs/promises";
+import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { readUsageRecords, type UsageRecord } from "./collectors/agy-hook.js";
+import {
+  getOrCreateLocalSalt,
+  hashProjectPath,
+  readUsageRecords,
+  type UsageRecord,
+} from "./collectors/agy-hook.js";
+import { detectAuthContext } from "./collectors/auth-detector.js";
 import { readGeminiOtelRecords } from "./collectors/gemini-otel.js";
 import {
   analyzeTranscriptStructure,
+  collectTranscriptUsageRecords,
   scanTranscriptActivity,
   type TranscriptActivityFallback,
 } from "./collectors/transcript-meta.js";
@@ -13,23 +22,137 @@ import { analyzeAntipatterns } from "./analyzers/antipatterns.js";
 import { diagnoseError } from "./analyzers/error-diagnoser.js";
 import { computeResetCountdown } from "./analyzers/countdown.js";
 import { SnapshotClient } from "./remote/snapshot-client.js";
+import { isReadonlyEnv, queryRollups } from "./storage/rollups.js";
+import type { AuthContext, AuthMode } from "./types.js";
 
 export interface ServerDependencies {
   snapshotClient?: SnapshotClient;
   usageLogPath?: string;
   geminiOtelPath?: string;
   brainDir?: string;
+  historyPath?: string | null;
+  saltPath?: string;
+  rollupsDir?: string;
+  readonly?: boolean;
+  authContext?: AuthContext;
+}
+
+async function resolveSaltForServer(deps: ServerDependencies): Promise<string> {
+  if (isReadonlyEnv(deps.readonly)) {
+    try {
+      return await getOrCreateLocalSalt(deps.saltPath);
+    } catch {
+      return "readonly-ephemeral-salt";
+    }
+  }
+  return getOrCreateLocalSalt(deps.saltPath);
+}
+
+async function resolveScopeProjectHash(
+  scope: "global" | "project",
+  workspaceDir: string | undefined,
+  deps: ServerDependencies,
+): Promise<string | undefined> {
+  if (scope !== "project") {
+    return undefined;
+  }
+  const targetDir =
+    workspaceDir && workspaceDir.trim().length > 0
+      ? workspaceDir.trim()
+      : process.cwd();
+  const salt = await resolveSaltForServer(deps);
+  return hashProjectPath(targetDir, salt);
+}
+
+function filterRecordsByScopeAndAuth(
+  records: UsageRecord[],
+  scope: "global" | "project",
+  projectHash: string | undefined,
+  authMode: AuthMode | "all",
+): UsageRecord[] {
+  return records.filter((r) => {
+    if (authMode !== "all" && (r.auth_mode ?? "unknown") !== authMode) {
+      return false;
+    }
+    if (scope === "project") {
+      return Boolean(projectHash) && r.project_hash === projectHash;
+    }
+    return true;
+  });
 }
 
 async function loadCombinedLocalRecords(
   deps: ServerDependencies,
   sinceMs?: number,
 ): Promise<UsageRecord[]> {
+  const salt = await resolveSaltForServer(deps);
   const [agyRecords, otelRecords] = await Promise.all([
-    readUsageRecords({ logPath: deps.usageLogPath, sinceMs }),
-    readGeminiOtelRecords({ otelPath: deps.geminiOtelPath, sinceMs }),
+    readUsageRecords({ logPath: deps.usageLogPath, sinceMs, salt }),
+    readGeminiOtelRecords({ otelPath: deps.geminiOtelPath, sinceMs, salt }),
   ]);
   return [...agyRecords, ...otelRecords];
+}
+
+async function loadMergedUsageRecords(
+  deps: ServerDependencies,
+  options: {
+    product: "agy" | "gemini-cli" | "all";
+    activeAuthMode: AuthMode;
+    sinceMs?: number;
+    nowMs?: number;
+  },
+): Promise<{ records: UsageRecord[]; dataModeOverride?: "transcript_token_logs" }> {
+  const salt = await resolveSaltForServer(deps);
+  const [agyHookRecords, otelRecords] = await Promise.all([
+    readUsageRecords({ logPath: deps.usageLogPath, sinceMs: options.sinceMs, salt }),
+    readGeminiOtelRecords({ otelPath: deps.geminiOtelPath, sinceMs: options.sinceMs, salt }),
+  ]);
+
+  const agyOnlyHooks = agyHookRecords.filter((r) => r.product === "agy");
+  const nonAgyHooks = agyHookRecords.filter((r) => r.product !== "agy");
+  const agyHasTokens = agyOnlyHooks.some(
+    (r) => r.input_tokens + (r.cache_read_tokens ?? 0) + r.output_tokens > 0,
+  );
+
+  if (options.product === "gemini-cli") {
+    return { records: [...otelRecords, ...nonAgyHooks] };
+  }
+
+  let transcriptRecords: UsageRecord[] = [];
+  if (!agyHasTokens) {
+    const collected = await collectTranscriptUsageRecords({
+      brainDir: deps.brainDir,
+      historyPath: deps.historyPath,
+      salt,
+      sinceMs: options.sinceMs,
+      nowMs: options.nowMs,
+      authMode: options.activeAuthMode,
+    });
+    transcriptRecords = collected.records;
+  }
+
+  const agySide = agyHasTokens
+    ? agyOnlyHooks
+    : transcriptRecords.length > 0
+      ? transcriptRecords
+      : agyOnlyHooks;
+
+  const usedTranscriptOnly =
+    !agyHasTokens &&
+    transcriptRecords.length > 0 &&
+    (options.product === "agy" || otelRecords.length === 0);
+
+  if (options.product === "agy") {
+    return {
+      records: agySide,
+      ...(usedTranscriptOnly ? { dataModeOverride: "transcript_token_logs" } : {}),
+    };
+  }
+
+  return {
+    records: [...agySide, ...nonAgyHooks, ...otelRecords],
+    ...(usedTranscriptOnly ? { dataModeOverride: "transcript_token_logs" } : {}),
+  };
 }
 
 function buildActivitySummary(
@@ -51,31 +174,144 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
 
   const server = new McpServer({
     name: "agycraft-mcp",
-    version: "0.1.0",
+    version: "0.2.0",
   });
 
   // 1. analyze_token_usage
   server.tool(
     "analyze_token_usage",
-    "Analyze local 5h/24h/7d token usage, shared-bucket exhaustion risk, and Thinking output cost share. 100% local numeric metadata only.",
+    "Analyze local 5h/24h/7d/30d/all token usage, KV cache efficiency, shared-bucket exhaustion risk, and optional hourly/daily/weekly/monthly time series. 100% local numeric metadata only.",
     {
-      window: z.enum(["5h", "24h", "7d"]).default("5h"),
+      window: z.enum(["5h", "24h", "7d", "30d", "all"]).default("5h"),
+      granularity: z
+        .enum(["summary", "hourly", "daily", "weekly", "monthly"])
+        .default("summary"),
+      timezone: z
+        .string()
+        .optional()
+        .describe("IANA timezone for time-series bucketing (default: UTC)."),
+      max_buckets: z
+        .number()
+        .int()
+        .min(1)
+        .max(90)
+        .default(31)
+        .describe("Maximum number of time-series buckets to return (1..90, default: 31)."),
       product: z.enum(["agy", "gemini-cli", "all"]).default("all"),
+      scope: z.enum(["global", "project"]).default("global"),
+      workspace_dir: z
+        .string()
+        .optional()
+        .describe(
+          "Workspace directory for project-scoped filtering (defaults to process.cwd() when scope='project'; hashed locally and never returned).",
+        ),
+      auth_mode: z
+        .enum(["all", "google_oauth", "gcp_adc", "api_key", "unknown"])
+        .default("all"),
     },
-    async ({ window, product }) => {
-      const [records, modelsSnap] = await Promise.all([
-        loadCombinedLocalRecords(deps),
+    async ({ window, granularity, timezone, max_buckets, product, scope, workspace_dir, auth_mode }) => {
+      const [modelsSnap, authContext, projectHash] = await Promise.all([
         client.get("models"),
+        deps.authContext ? Promise.resolve(deps.authContext) : detectAuthContext(),
+        resolveScopeProjectHash(scope, workspace_dir, deps),
       ]);
 
-      const analysis = analyzeTokenWindow(records, {
+      if (granularity !== "summary") {
+        const salt = await resolveSaltForServer(deps);
+        const rollupRes = await queryRollups({
+          rollupsDir: deps.rollupsDir,
+          usageLogPath: deps.usageLogPath,
+          geminiOtelPath: deps.geminiOtelPath,
+          brainDir: deps.brainDir,
+          historyPath: deps.historyPath,
+          saltPath: deps.saltPath,
+          salt,
+          models: modelsSnap.data.models,
+          window,
+          granularity,
+          product,
+          scope,
+          projectHash,
+          authMode: auth_mode,
+          timezone,
+          maxBuckets: max_buckets,
+          readonly: deps.readonly,
+          transcriptAuthMode: authContext.active_auth_mode,
+        });
+
+        const tot = rollupRes.summary_totals;
+        const isSpecificAuthEmpty = auth_mode !== "all" && tot.requests === 0;
+        const dataMode = resolveDataMode(tot.requests, tot.total_tokens);
+        const usageNote = isSpecificAuthEmpty
+          ? `No usage records matched auth_mode="${auth_mode}" in the ${window} window (active local auth mode is "${authContext.active_auth_mode}").`
+          : dataMode === "hook_events_without_tokens"
+            ? `Local hook events (${tot.requests} record(s)) were recorded without token or model fields. Refer to the official AGY/CLI quota UI for authoritative remaining %, or enable Gemini CLI OTel for exact local token counts.`
+            : undefined;
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  window,
+                  granularity,
+                  product_filter: product,
+                  scope,
+                  ...(scope === "project" && projectHash
+                    ? {
+                        project_hash: projectHash,
+                        unattributed_sessions_excluded: tot.unattributed_sessions_excluded,
+                      }
+                    : {}),
+                  auth_mode_filter: auth_mode,
+                  data_mode: dataMode,
+                  ...(usageNote ? { usage_note: usageNote } : {}),
+                  record_count: tot.requests,
+                  session_count: isSpecificAuthEmpty ? 0 : tot.session_count,
+                  total_uncached_input_tokens: tot.uncached_input_tokens,
+                  total_cache_read_tokens: tot.cache_read_tokens,
+                  total_input_tokens: tot.input_tokens,
+                  total_output_tokens: tot.output_tokens,
+                  total_tokens: tot.total_tokens,
+                  cache_hit_rate_pct: tot.cache_hit_rate_pct,
+                  error_count: tot.error_count,
+                  rate_limit_429_count: tot.rate_limit_429_count,
+                  below_kv_cache_threshold_requests: tot.below_kv_cache_threshold_requests,
+                  estimated_total_usd: tot.estimated_total_usd,
+                  estimated_cache_savings_usd: tot.estimated_cache_savings_usd,
+                  time_series: rollupRes.time_series,
+                  time_series_meta: rollupRes.time_series_meta,
+                  models_snapshot_source: modelsSnap.source,
+                  privacy_note: "100% local numeric aggregation; zero user data uploaded.",
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      }
+
+      const merged = await loadMergedUsageRecords(deps, {
+        product,
+        activeAuthMode: authContext.active_auth_mode,
+      });
+
+      const analysis = analyzeTokenWindow(merged.records, {
         window,
         product,
         models: modelsSnap.data.models,
+        scope,
+        projectHash,
+        authMode: auth_mode,
+        activeAuthMode: authContext.active_auth_mode,
+        dataModeOverride: merged.dataModeOverride,
       });
 
+      const isSpecificAuthEmpty = auth_mode !== "all" && analysis.record_count === 0;
       const transcriptFallback =
-        analysis.record_count === 0
+        !isSpecificAuthEmpty && analysis.record_count === 0 && scope === "global"
           ? await scanTranscriptActivity({ brainDir: deps.brainDir })
           : undefined;
 
@@ -83,12 +319,20 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
       const activitySummary = transcriptFallback
         ? buildActivitySummary(transcriptFallback, summaryWindow)
         : undefined;
-      const effectiveSessionCount =
-        analysis.record_count > 0
+      const effectiveSessionCount = isSpecificAuthEmpty
+        ? 0
+        : analysis.record_count > 0
           ? analysis.session_count
           : summaryWindow === "5h"
             ? (transcriptFallback?.window_5h.session_count ?? 0)
             : (transcriptFallback?.window_7d.session_count ?? 0);
+
+      const finalAnalysis = isSpecificAuthEmpty
+        ? {
+            ...analysis,
+            usage_note: `No usage records matched auth_mode="${auth_mode}" in the ${window} window (active local auth mode is "${authContext.active_auth_mode}").`,
+          }
+        : analysis;
 
       return {
         content: [
@@ -97,7 +341,7 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
             text: JSON.stringify(
               {
                 ...(activitySummary ? { activity_summary: activitySummary } : {}),
-                ...analysis,
+                ...finalAnalysis,
                 session_count: effectiveSessionCount,
                 ...(transcriptFallback
                   ? { transcript_activity_fallback: transcriptFallback }
@@ -117,23 +361,84 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
   // 2. get_saving_recommendations
   server.tool(
     "get_saving_recommendations",
-    "Detect quota-burning antipatterns (long-session snowball, heavy model mismatch, Thinking downgrade opportunity, and autonomous failure loops) from local numeric usage and optional structural transcript metadata.",
+    "Detect quota-burning antipatterns (long-session snowball, heavy model mismatch, Thinking downgrade opportunity, KV cache inefficiency, peak burst 429s, and autonomous failure loops) from local numeric usage and optional structural transcript metadata.",
     {
       window: z.enum(["24h", "7d"]).default("24h"),
+      scope: z.enum(["global", "project"]).default("global"),
       transcript_path: z
         .string()
         .optional()
         .describe("Optional local transcript.jsonl path for structural step/loop counting only (never reads prompt/content)."),
+      loopThreshold: z
+        .number()
+        .int()
+        .positive()
+        .default(4)
+        .describe("Consecutive tool-failure streak threshold for infinite-loop detection (default: 4)."),
+      workspace_dir: z
+        .string()
+        .optional()
+        .describe("Optional workspace directory path for .geminiignore check and project-scoped filtering."),
+      timezone: z
+        .string()
+        .optional()
+        .describe("IANA timezone for peak_hours bucketing (default: UTC)."),
     },
-    async ({ window, transcript_path }) => {
-      const [records, transcriptMeta] = await Promise.all([
-        loadCombinedLocalRecords(deps),
-        transcript_path ? analyzeTranscriptStructure(transcript_path) : Promise.resolve(null),
-      ]);
+    async ({ window, scope, transcript_path, loopThreshold, workspace_dir, timezone }) => {
+      const [modelsSnap, authContext, projectHash, transcriptMeta, hasGeminiIgnore] =
+        await Promise.all([
+          client.get("models"),
+          deps.authContext ? Promise.resolve(deps.authContext) : detectAuthContext(),
+          resolveScopeProjectHash(scope, workspace_dir, deps),
+          transcript_path
+            ? analyzeTranscriptStructure(transcript_path, loopThreshold)
+            : Promise.resolve(null),
+          workspace_dir
+            ? access(join(workspace_dir, ".geminiignore"))
+                .then(() => true)
+                .catch(() => false)
+            : Promise.resolve(undefined),
+        ]);
 
-      const report = analyzeAntipatterns(records, {
+      const merged = await loadMergedUsageRecords(deps, {
+        product: "all",
+        activeAuthMode: authContext.active_auth_mode,
+      });
+
+      const salt = await resolveSaltForServer(deps);
+      const rollupHourly = await queryRollups({
+        rollupsDir: deps.rollupsDir,
+        usageLogPath: deps.usageLogPath,
+        geminiOtelPath: deps.geminiOtelPath,
+        brainDir: deps.brainDir,
+        historyPath: deps.historyPath,
+        saltPath: deps.saltPath,
+        salt,
+        models: modelsSnap.data.models,
         window,
+        granularity: "hourly",
+        product: "all",
+        scope,
+        projectHash,
+        timezone,
+        maxBuckets: 90,
+        readonly: deps.readonly,
+        transcriptAuthMode: authContext.active_auth_mode,
+      }).catch(() => null);
+
+      const report = analyzeAntipatterns(merged.records, {
+        window,
+        scope,
+        projectHash,
         transcriptMeta,
+        hasGeminiIgnore,
+        hourlyBuckets: rollupHourly?.time_series,
+        models: modelsSnap.data.models,
+        timezone,
+        authContext: {
+          active_auth_mode: authContext.active_auth_mode,
+          has_mixed_auth: authContext.has_mixed_auth,
+        },
       });
 
       return {
@@ -217,7 +522,13 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
       ]);
 
       let models = modelsSnap.data.models;
-      if (provider !== "all") {
+      if (provider === "antigravity") {
+        models = models.filter(
+          (m) =>
+            m.provider === "antigravity" ||
+            Boolean(m.availability?.products?.includes("agy")),
+        );
+      } else if (provider !== "all") {
         models = models.filter((m) => m.provider === provider);
       }
 
@@ -312,26 +623,70 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
       plan: z.enum(["free", "pro", "ultra"]).optional(),
       product: z.enum(["agy", "cli", "api", "web"]).optional(),
       timezone: z.string().optional().describe("IANA timezone (e.g. 'Asia/Shanghai', 'America/Los_Angeles')."),
+      scope: z.enum(["global", "project"]).default("global"),
+      workspace_dir: z
+        .string()
+        .optional()
+        .describe(
+          "Workspace directory for project-scoped filtering (defaults to process.cwd() when scope='project'; hashed locally and never returned).",
+        ),
+      auth_mode: z
+        .enum(["all", "google_oauth", "gcp_adc", "api_key", "unknown"])
+        .default("all"),
     },
-    async ({ plan, product, timezone }) => {
+    async ({ plan, product, timezone, scope, workspace_dir, auth_mode }) => {
       const nowMs = Date.now();
-      const [records, statusSnap, quotasSnap, updatesSnap] = await Promise.all([
-        loadCombinedLocalRecords(deps, nowMs - 7 * 86400 * 1000),
-        client.get("status"),
-        client.get("quotas"),
-        client.get("updates"),
-      ]);
+      const since7d = nowMs - 7 * 86400 * 1000;
+      const [statusSnap, quotasSnap, updatesSnap, authContext, projectHash] =
+        await Promise.all([
+          client.get("status"),
+          client.get("quotas"),
+          client.get("updates"),
+          deps.authContext ? Promise.resolve(deps.authContext) : detectAuthContext(),
+          resolveScopeProjectHash(scope, workspace_dir, deps),
+        ]);
+
+      const merged = await loadMergedUsageRecords(deps, {
+        product: "all",
+        activeAuthMode: authContext.active_auth_mode,
+        sinceMs: since7d,
+        nowMs,
+      });
+
+      const effectiveBase = filterRecordsByScopeAndAuth(
+        merged.records,
+        "global",
+        undefined,
+        auth_mode,
+      );
+      const effectiveRecords = filterRecordsByScopeAndAuth(
+        merged.records,
+        scope,
+        projectHash,
+        auth_mode,
+      );
+      const effectiveTotalTokens7d = effectiveRecords.reduce(
+        (sum, r) => sum + r.input_tokens + (r.cache_read_tokens ?? 0) + r.output_tokens,
+        0,
+      );
+      const usingTranscriptTokenLogs = merged.dataModeOverride === "transcript_token_logs";
+      const unattributedExcluded = new Set(
+        effectiveBase
+          .filter((r) => !r.project_hash)
+          .map((r) => r.session_hash || "default-session"),
+      ).size;
 
       const fiveHoursAgo = nowMs - 5 * 3600 * 1000;
-      const in5h = records
+      const in5h = effectiveRecords
         .map((r) => Date.parse(r.ts))
         .filter((t) => !Number.isNaN(t) && t >= fiveHoursAgo);
-      const in7d = records
+      const in7d = effectiveRecords
         .map((r) => Date.parse(r.ts))
         .filter((t) => !Number.isNaN(t));
 
+      const isSpecificAuthEmpty = auth_mode !== "all" && effectiveRecords.length === 0;
       const transcriptFallback =
-        records.length === 0
+        !isSpecificAuthEmpty && effectiveRecords.length === 0 && scope === "global"
           ? await scanTranscriptActivity({
               brainDir: deps.brainDir,
               nowMs,
@@ -370,14 +725,15 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
         ? buildActivitySummary(transcriptFallback, "5h")
         : undefined;
 
-      const totalTokens7d = records.reduce(
-        (sum, r) => sum + r.input_tokens + r.output_tokens,
-        0,
+      const statusDataMode = resolveDataMode(
+        effectiveRecords.length,
+        effectiveTotalTokens7d,
+        usingTranscriptTokenLogs ? "transcript_token_logs" : undefined,
       );
-      const statusDataMode = resolveDataMode(records.length, totalTokens7d);
-      const statusUsageNote =
-        statusDataMode === "hook_events_without_tokens"
-          ? `Local hook events (${records.length} record(s)) were recorded without token or model fields. Refer to the official AGY/CLI quota UI for authoritative remaining %, or enable Gemini CLI OTel for exact local token counts.`
+      const statusUsageNote = isSpecificAuthEmpty
+        ? `No usage records matched auth_mode="${auth_mode}" in the 7d window (active local auth mode is "${authContext.active_auth_mode}").`
+        : statusDataMode === "hook_events_without_tokens"
+          ? `Local hook events (${effectiveRecords.length} record(s)) were recorded without token or model fields. Refer to the official AGY/CLI quota UI for authoritative remaining %, or enable Gemini CLI OTel for exact local token counts.`
           : undefined;
 
       return {
@@ -389,11 +745,21 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
                 ...(statusActivitySummary
                   ? { activity_summary: statusActivitySummary }
                   : {}),
+                scope,
+                ...(scope === "project" && projectHash
+                  ? {
+                      project_hash: projectHash,
+                      unattributed_sessions_excluded: unattributedExcluded,
+                    }
+                  : {}),
+                auth_mode_filter: auth_mode,
+                auth_context: authContext,
                 data_mode: statusDataMode,
                 ...(statusUsageNote ? { usage_note: statusUsageNote } : {}),
-                session_count:
-                  records.length > 0
-                    ? new Set(records.map((r) => r.session_hash)).size
+                session_count: isSpecificAuthEmpty
+                  ? 0
+                  : effectiveRecords.length > 0
+                    ? new Set(effectiveRecords.map((r) => r.session_hash)).size
                     : (transcriptFallback?.window_5h.session_count ?? 0),
                 overall_status: statusSnap.data.overall_status,
                 surfaces: statusSnap.data.surfaces,

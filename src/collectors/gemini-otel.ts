@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { getDefaultGeminiTelemetryPath } from "../paths.js";
 import {
   type UsageRecord,
+  getOrCreateLocalSalt,
   hashSessionId,
   sanitizeUsagePayload,
 } from "./agy-hook.js";
@@ -15,9 +16,10 @@ export async function readGeminiOtelRecords(options?: {
   otelPath?: string;
   sinceMs?: number;
   salt?: string;
+  saltPath?: string;
 }): Promise<UsageRecord[]> {
   const otelPath = options?.otelPath ?? getDefaultGeminiTelemetryPath();
-  const salt = options?.salt ?? "gemini-otel-readonly-salt";
+  const salt = options?.salt ?? (await getOrCreateLocalSalt(options?.saltPath));
 
   let content: string;
   try {
@@ -51,13 +53,26 @@ export async function readGeminiOtelRecords(options?: {
         entry["completion_tokens"],
       );
 
+      const cacheReadTokens = firstNumber(
+        attrs["gen_ai.usage.cache_read_input_tokens"],
+        attrs["cache_read_tokens"],
+        attrs["cached_content_token_count"],
+        entry["cache_read_tokens"],
+      );
+      const thinkingTokens = firstNumber(
+        attrs["gen_ai.usage.thinking_tokens"],
+        attrs["thinking_tokens"],
+        attrs["thoughts_token_count"],
+        entry["thinking_tokens"],
+      );
+
       // Skip non-LLM spans that have no token usage and no error code
       const errorCode =
         attrs["error.type"] ??
         attrs["http.response.status_code"] ??
         entry["error_code"] ??
         null;
-      if (inputTokens === 0 && outputTokens === 0 && !errorCode) {
+      if (inputTokens === 0 && cacheReadTokens === 0 && outputTokens === 0 && !errorCode) {
         continue;
       }
 
@@ -78,7 +93,9 @@ export async function readGeminiOtelRecords(options?: {
             entry["model"] ??
             "unknown",
           input_tokens: inputTokens,
+          cache_read_tokens: cacheReadTokens,
           output_tokens: outputTokens,
+          thinking_tokens: thinkingTokens,
           context_used_pct: attrs["context_used_pct"] ?? null,
           tool_calls: firstNumber(attrs["tool_calls"], entry["tool_calls"]),
           turn_index: firstNumber(attrs["turn_index"], entry["turn_index"]),

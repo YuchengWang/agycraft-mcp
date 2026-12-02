@@ -199,6 +199,9 @@ describe("MCP Server (5 tools end-to-end)", () => {
         }),
         usageLogPath,
         geminiOtelPath: join(hookOnlyDir, "missing-otel.jsonl"),
+        brainDir: join(hookOnlyDir, "missing-brain"),
+        historyPath: join(hookOnlyDir, "missing-history.jsonl"),
+        saltPath,
       });
 
       const [ct, st] = InMemoryTransport.createLinkedPair();
@@ -229,6 +232,454 @@ describe("MCP Server (5 tools end-to-end)", () => {
       await c.close();
     } finally {
       await rm(hookOnlyDir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips global brain scan in get_ecosystem_status when AGYCRAFT_CONFIG_DIR sandbox is active", async () => {
+    const sandboxDir = await mkdtemp(join(tmpdir(), "agycraft-sandbox-iso-"));
+    const prevConfig = process.env.AGYCRAFT_CONFIG_DIR;
+    const prevBrain = process.env.AGYCRAFT_BRAIN_DIR;
+    try {
+      process.env.AGYCRAFT_CONFIG_DIR = sandboxDir;
+      delete process.env.AGYCRAFT_BRAIN_DIR;
+
+      const sandboxServer = createAgycraftServer({
+        snapshotClient: new SnapshotClient({
+          cacheDir: join(sandboxDir, "cache"),
+          offlineOnly: true,
+        }),
+        usageLogPath: join(sandboxDir, "usage.jsonl"),
+        geminiOtelPath: join(sandboxDir, "missing-otel.jsonl"),
+      });
+
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      const c = new Client({ name: "sandbox-iso-client", version: "0.1.0" });
+      await Promise.all([sandboxServer.connect(st), c.connect(ct)]);
+
+      const status = await c.callTool({
+        name: "get_ecosystem_status",
+        arguments: { timezone: "UTC" },
+      });
+      const statusJson = JSON.parse((status.content as Array<{ text: string }>)[0]!.text);
+      expect(statusJson.session_count).toBe(0);
+      expect(statusJson.activity_summary).toBeUndefined();
+      expect(statusJson.transcript_activity_fallback.window_5h.session_count).toBe(0);
+      expect(statusJson.transcript_activity_fallback.window_7d.session_count).toBe(0);
+
+      await c.close();
+    } finally {
+      if (prevConfig === undefined) delete process.env.AGYCRAFT_CONFIG_DIR;
+      else process.env.AGYCRAFT_CONFIG_DIR = prevConfig;
+      if (prevBrain === undefined) delete process.env.AGYCRAFT_BRAIN_DIR;
+      else process.env.AGYCRAFT_BRAIN_DIR = prevBrain;
+      await rm(sandboxDir, { recursive: true, force: true });
+    }
+  });
+
+  it("counts distinct non-hex session_hash records and KV-cache cold requests in analyze_token_usage", async () => {
+    const multiDir = await mkdtemp(join(tmpdir(), "agycraft-multisess-"));
+    try {
+      const usageLogPath = join(multiDir, "usage.jsonl");
+      const nowIso = new Date().toISOString();
+      await writeFile(
+        usageLogPath,
+        [
+          JSON.stringify({ ts: nowIso, product: "agy", session_hash: "sess_snowball1", model: "gemini-4-neon", input_tokens: 2000, output_tokens: 200 }),
+          JSON.stringify({ ts: nowIso, product: "agy", session_hash: "sess_mismatch1", model: "gemini-4-hydrogen", input_tokens: 3000, output_tokens: 300 }),
+          JSON.stringify({ ts: nowIso, product: "agy", session_hash: "sess_think1", model: "gemini-4-neon", input_tokens: 10000, output_tokens: 500 }),
+        ].join("\n"),
+        "utf8",
+      );
+
+      const s = createAgycraftServer({
+        snapshotClient: new SnapshotClient({ cacheDir: join(multiDir, "cache"), offlineOnly: true }),
+        usageLogPath,
+        geminiOtelPath: join(multiDir, "missing-otel.jsonl"),
+      });
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      const c = new Client({ name: "multisess-client", version: "0.1.0" });
+      await Promise.all([s.connect(st), c.connect(ct)]);
+
+      const usage = await c.callTool({
+        name: "analyze_token_usage",
+        arguments: { window: "5h", product: "all" },
+      });
+      const usageJson = JSON.parse((usage.content as Array<{ text: string }>)[0]!.text);
+      expect(usageJson.record_count).toBe(3);
+      expect(usageJson.session_count).toBe(3);
+      expect(usageJson.below_kv_cache_threshold_requests).toBe(2);
+
+      await c.close();
+    } finally {
+      await rm(multiDir, { recursive: true, force: true });
+    }
+  });
+
+  it("exposes loopThreshold and workspace_dir .geminiignore check in get_saving_recommendations, and supports provider='antigravity' for hydrogen", async () => {
+    const listed = await client.listTools();
+    const recTool = listed.tools.find((t) => t.name === "get_saving_recommendations");
+    const props = (recTool?.inputSchema as { properties?: Record<string, unknown> })?.properties;
+    expect(props).toHaveProperty("loopThreshold");
+    expect(props).toHaveProperty("workspace_dir");
+
+    const transcriptPath = join(tempDir, "short-loop.jsonl");
+    await writeFile(
+      transcriptPath,
+      [
+        JSON.stringify({ role: "tool", tool_name: "run_command", exit_code: 1 }),
+        JSON.stringify({ role: "tool", tool_name: "run_command", exit_code: 1 }),
+      ].join("\n"),
+      "utf8",
+    );
+
+    const recs = await client.callTool({
+      name: "get_saving_recommendations",
+      arguments: {
+        window: "24h",
+        transcript_path: transcriptPath,
+        loopThreshold: 2,
+        workspace_dir: tempDir,
+      },
+    });
+    const recsJson = JSON.parse((recs.content as Array<{ text: string }>)[0]!.text);
+    const categories = (recsJson.recommendations as Array<{ category: string }>).map((r) => r.category);
+    expect(categories).toContain("infinite_loop_warning");
+    expect(categories).toContain("missing_geminiignore");
+    const ignoreRec = (recsJson.recommendations as Array<{ category: string; action: string }>).find(
+      (r) => r.category === "missing_geminiignore",
+    );
+    expect(ignoreRec?.action).toContain(".venv/");
+    expect(ignoreRec?.action).toContain("*.parquet");
+
+    const guide = await client.callTool({
+      name: "lookup_model_guide",
+      arguments: { model_id: "hydrogen", provider: "antigravity" },
+    });
+    const guideJson = JSON.parse((guide.content as Array<{ text: string }>)[0]!.text);
+    expect(guideJson.models.length).toBeGreaterThanOrEqual(1);
+    expect((guideJson.models as Array<{ id: string }>).some((m) => m.id === "gemini-4-hydrogen")).toBe(true);
+  });
+
+  it("supports project vs global scope, transcript_token_logs fallback, auth_mode filter, and auth_context in status", async () => {
+    const isoDir = await mkdtemp(join(tmpdir(), "agycraft-scope-"));
+    try {
+      const brainDir = join(isoDir, "brain");
+      const historyPath = join(isoDir, "history.jsonl");
+      const saltPath = join(isoDir, ".salt");
+      const workspaceA = join(isoDir, "secret-repo-a");
+      const workspaceB = join(isoDir, "secret-repo-b");
+
+      const sessA = "aaaa1111-2222-3333-4444-555555555555";
+      const sessB = "bbbb1111-2222-3333-4444-666666666666";
+      const sessSub = "cccc1111-2222-3333-4444-777777777777";
+
+      await mkdir(join(brainDir, sessA, ".system_generated", "logs"), { recursive: true });
+      await mkdir(join(brainDir, sessB, ".system_generated", "logs"), { recursive: true });
+      await mkdir(join(brainDir, sessSub, ".system_generated", "logs"), { recursive: true });
+
+      await writeFile(
+        historyPath,
+        [
+          JSON.stringify({ display: "PRIVATE_A", timestamp: Date.now(), workspace: workspaceA, conversationId: sessA }),
+          JSON.stringify({ display: "PRIVATE_B", timestamp: Date.now(), workspace: workspaceB, conversationId: sessB }),
+        ].join("\n"),
+        "utf8",
+      );
+
+      const recentIso = new Date(Date.now() - 600_000).toISOString();
+      await writeFile(
+        join(brainDir, sessA, ".system_generated", "logs", "transcript.jsonl"),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          created_at: recentIso,
+          model: "gemini-4-hydrogen-medium",
+          input_tokens: 12000,
+          cache_read_tokens: 3000,
+          output_tokens: 400,
+        }),
+        "utf8",
+      );
+      await writeFile(
+        join(brainDir, sessB, ".system_generated", "logs", "transcript.jsonl"),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          created_at: recentIso,
+          model: "gemini-4-neon",
+          input_tokens: 8000,
+          cache_read_tokens: 0,
+          output_tokens: 200,
+        }),
+        "utf8",
+      );
+      await writeFile(
+        join(brainDir, sessSub, ".system_generated", "logs", "transcript.jsonl"),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          created_at: recentIso,
+          model: "gemini-3.8-flash",
+          input_tokens: 1000,
+          cache_read_tokens: 0,
+          output_tokens: 50,
+        }),
+        "utf8",
+      );
+
+      const scopeServer = createAgycraftServer({
+        snapshotClient: new SnapshotClient({ cacheDir: join(isoDir, "cache"), offlineOnly: true }),
+        usageLogPath: join(isoDir, "missing-usage.jsonl"),
+        geminiOtelPath: join(isoDir, "missing-otel.jsonl"),
+        brainDir,
+        historyPath,
+        saltPath,
+        authContext: {
+          active_auth_mode: "google_oauth",
+          detected_modes: ["google_oauth", "gcp_adc"],
+          has_mixed_auth: true,
+          isolation_note: "Mixed auth test note",
+        },
+      });
+
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      const c = new Client({ name: "scope-test-client", version: "0.1.0" });
+      await Promise.all([scopeServer.connect(st), c.connect(ct)]);
+
+      const globalUsage = await c.callTool({
+        name: "analyze_token_usage",
+        arguments: { window: "5h", product: "all", scope: "global" },
+      });
+      const globalJson = JSON.parse((globalUsage.content as Array<{ text: string }>)[0]!.text);
+      expect(globalJson.data_mode).toBe("transcript_token_logs");
+      expect(globalJson.scope).toBe("global");
+      expect(globalJson.total_input_tokens).toBe(24000);
+      expect(globalJson.session_count).toBe(3);
+
+      const projUsage = await c.callTool({
+        name: "analyze_token_usage",
+        arguments: {
+          window: "5h",
+          product: "all",
+          scope: "project",
+          workspace_dir: workspaceA,
+        },
+      });
+      const projText = (projUsage.content as Array<{ text: string }>)[0]!.text;
+      const projJson = JSON.parse(projText);
+      expect(projJson.data_mode).toBe("transcript_token_logs");
+      expect(projJson.scope).toBe("project");
+      expect(projJson.project_hash).toMatch(/^[a-f0-9]{12}$/);
+      expect(projJson.total_input_tokens).toBe(15000);
+      expect(projJson.total_output_tokens).toBe(400);
+      expect(projJson.session_count).toBe(1);
+      expect(projJson.unattributed_sessions_excluded).toBe(1);
+      expect(projText).not.toContain("secret-repo-a");
+      expect(projText).not.toContain("PRIVATE_A");
+
+      const mismatchAuth = await c.callTool({
+        name: "analyze_token_usage",
+        arguments: { window: "5h", auth_mode: "api_key" },
+      });
+      const mismatchJson = JSON.parse((mismatchAuth.content as Array<{ text: string }>)[0]!.text);
+      expect(mismatchJson.record_count).toBe(0);
+
+      const status = await c.callTool({
+        name: "get_ecosystem_status",
+        arguments: { scope: "project", workspace_dir: workspaceA },
+      });
+      const statusText = (status.content as Array<{ text: string }>)[0]!.text;
+      const statusJson = JSON.parse(statusText);
+      expect(statusJson.data_mode).toBe("transcript_token_logs");
+      expect(statusJson.scope).toBe("project");
+      expect(statusJson.project_hash).toBe(projJson.project_hash);
+      expect(statusJson.session_count).toBe(1);
+      expect(statusJson.auth_context.has_mixed_auth).toBe(true);
+      expect(statusJson.auth_context.active_auth_mode).toBe("google_oauth");
+      expect(statusText).not.toContain("secret-repo-a");
+
+      await c.close();
+    } finally {
+      await rm(isoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports time_series rollups, merges OTel + AGY transcript by product, and guards inactive auth_mode fallback", async () => {
+    const isoDir = await mkdtemp(join(tmpdir(), "agycraft-srv-p0-"));
+    try {
+      const brainDir = join(isoDir, "brain");
+      const historyPath = join(isoDir, "history.jsonl");
+      const otelPath = join(isoDir, "telemetry_stats.jsonl");
+      const usageLogPath = join(isoDir, "usage.jsonl");
+      const saltPath = join(isoDir, ".salt");
+      const rollupsDir = join(isoDir, "rollups");
+      const workspaceA = join(isoDir, "ws-a");
+      await mkdir(workspaceA, { recursive: true });
+
+      const nowIso = new Date(Date.now() - 10 * 60_000).toISOString();
+      const agySession = "agy-sess-1";
+      await mkdir(join(brainDir, agySession, ".system_generated", "logs"), {
+        recursive: true,
+      });
+      await writeFile(
+        historyPath,
+        JSON.stringify({
+          conversationId: agySession,
+          workspace: workspaceA,
+          timestamp: Date.now() - 600_000,
+        }) + "\n",
+        "utf8",
+      );
+      await writeFile(
+        join(brainDir, agySession, ".system_generated", "logs", "transcript.jsonl"),
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          timestamp: nowIso,
+          model: "gemini-4-hydrogen-medium",
+          usage: { input_tokens: 10000, cache_read_tokens: 5000, output_tokens: 300 },
+        }) + "\n",
+        "utf8",
+      );
+
+      // OTel has Gemini CLI data too
+      await writeFile(
+        otelPath,
+        JSON.stringify({
+          timestamp: nowIso,
+          attributes: {
+            "session.id": "gemini-cli-1",
+            "gen_ai.request.model": "gemini-3.8-flash",
+            "gen_ai.usage.input_tokens": 4000,
+            "gen_ai.usage.output_tokens": 200,
+          },
+        }) + "\n",
+        "utf8",
+      );
+
+      const s = createAgycraftServer({
+        snapshotClient: new SnapshotClient({ cacheDir: join(isoDir, "cache") }),
+        usageLogPath,
+        geminiOtelPath: otelPath,
+        brainDir,
+        historyPath,
+        saltPath,
+        rollupsDir,
+        authContext: {
+          active_auth_mode: "google_oauth",
+          detected_modes: ["google_oauth"],
+          has_mixed_auth: false,
+          isolation_note: "Google OAuth active",
+        },
+      });
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      const c = new Client({ name: "test-client-p0", version: "0.2.0" });
+      await Promise.all([s.connect(st), c.connect(ct)]);
+
+      // 1. product='all' merges OTel + AGY transcript instead of short-circuiting AGY
+      const summaryRes = await c.callTool({
+        name: "analyze_token_usage",
+        arguments: { window: "5h", product: "all", granularity: "summary" },
+      });
+      const summaryJson = JSON.parse(
+        (summaryRes.content as Array<{ text: string }>)[0]!.text,
+      );
+      expect(summaryJson.record_count).toBe(2);
+      expect(summaryJson.total_uncached_input_tokens).toBe(14000);
+      expect(summaryJson.total_cache_read_tokens).toBe(5000);
+      expect(summaryJson.time_series).toBeUndefined();
+
+      // 2. granularity='daily' returns flat time_series & time_series_meta without nested by_model
+      const tsRes = await c.callTool({
+        name: "analyze_token_usage",
+        arguments: {
+          window: "30d",
+          granularity: "daily",
+          timezone: "UTC",
+          max_buckets: 10,
+        },
+      });
+      const tsJson = JSON.parse((tsRes.content as Array<{ text: string }>)[0]!.text);
+      expect(Array.isArray(tsJson.time_series)).toBe(true);
+      expect(tsJson.time_series.length).toBeGreaterThanOrEqual(1);
+      expect(tsJson.time_series[0].by_model).toBeUndefined();
+      expect(tsJson.time_series_meta.granularity).toBe("daily");
+      expect(tsJson.time_series_meta.source).toBe("rollups");
+
+      // 3. Inactive auth_mode ('api_key') must return session_count=0 and never fall back to global transcript activity
+      const emptyAuthRes = await c.callTool({
+        name: "analyze_token_usage",
+        arguments: { window: "5h", auth_mode: "api_key" },
+      });
+      const emptyAuthJson = JSON.parse(
+        (emptyAuthRes.content as Array<{ text: string }>)[0]!.text,
+      );
+      expect(emptyAuthJson.record_count).toBe(0);
+      expect(emptyAuthJson.session_count).toBe(0);
+      expect(emptyAuthJson.transcript_activity_fallback).toBeUndefined();
+      expect(emptyAuthJson.usage_note).toContain('auth_mode="api_key"');
+
+      const emptyAuthStatus = await c.callTool({
+        name: "get_ecosystem_status",
+        arguments: { auth_mode: "api_key" },
+      });
+      const emptyStatusJson = JSON.parse(
+        (emptyAuthStatus.content as Array<{ text: string }>)[0]!.text,
+      );
+      expect(emptyStatusJson.session_count).toBe(0);
+      expect(emptyStatusJson.transcript_activity_fallback).toBeUndefined();
+      expect(emptyStatusJson.usage_note).toContain('auth_mode="api_key"');
+
+      // 4. get_saving_recommendations supports scope='project', timezone, behavior_summary, and executive_summary
+      const listedTools = await c.listTools();
+      const recTool = listedTools.tools.find((t) => t.name === "get_saving_recommendations");
+      expect(
+        (recTool?.inputSchema as { properties?: Record<string, unknown> })?.properties,
+      ).toHaveProperty("timezone");
+
+      const recsGlobalRes = await c.callTool({
+        name: "get_saving_recommendations",
+        arguments: { window: "7d", scope: "global", timezone: "Asia/Shanghai" },
+      });
+      const recsGlobalText = (recsGlobalRes.content as Array<{ text: string }>)[0]!.text;
+      const recsGlobalJson = JSON.parse(recsGlobalText);
+      expect(recsGlobalJson.behavior_summary).toBeDefined();
+      expect(recsGlobalJson.behavior_summary.project_share_of_global_pct).toBeNull();
+      expect(recsGlobalJson.behavior_summary.auth_context).toEqual({
+        active_auth_mode: "google_oauth",
+        has_mixed_auth: false,
+      });
+      expect(Array.isArray(recsGlobalJson.behavior_summary.top_models)).toBe(true);
+      expect(recsGlobalJson.behavior_summary.top_models[0]).toHaveProperty("token_share_pct");
+      expect(Array.isArray(recsGlobalJson.behavior_summary.peak_hours)).toBe(true);
+      expect(typeof recsGlobalJson.executive_summary).toBe("string");
+      expect(recsGlobalJson.executive_summary).toContain("API-equivalent shadow cost saved");
+      expect(recsGlobalText).not.toContain(workspaceA);
+      expect(recsGlobalText).not.toContain(isoDir);
+
+      const recsRes = await c.callTool({
+        name: "get_saving_recommendations",
+        arguments: {
+          window: "24h",
+          scope: "project",
+          workspace_dir: workspaceA,
+          timezone: "Asia/Shanghai",
+        },
+      });
+      const recsText = (recsRes.content as Array<{ text: string }>)[0]!.text;
+      const recsJson = JSON.parse(recsText);
+      expect(recsJson.scope).toBe("project");
+      expect(recsJson.analyzed_records).toBe(1);
+      expect(typeof recsJson.behavior_summary.project_share_of_global_pct).toBe("number");
+      expect(recsJson.behavior_summary.project_share_of_global_pct).toBeGreaterThan(0);
+      expect(recsJson.behavior_summary.project_share_of_global_pct).toBeLessThan(100);
+      expect(recsJson.behavior_summary.peak_hours.length).toBe(1);
+      expect(recsJson.executive_summary).toContain("24h project summary:");
+      expect(recsText).not.toContain(workspaceA);
+      expect(recsText).not.toContain(isoDir);
+
+      await c.close();
+    } finally {
+      await rm(isoDir, { recursive: true, force: true });
     }
   });
 });

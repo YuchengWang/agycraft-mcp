@@ -13,6 +13,9 @@ import {
   scanTranscriptActivity,
 } from "../src/collectors/transcript-meta.js";
 import { runDoctor, formatDoctorReport } from "../src/cli/doctor.js";
+import { detectAuthContext } from "../src/collectors/auth-detector.js";
+import { buildConversationProjectIndex } from "../src/collectors/transcript-meta.js";
+import { getOrCreateLocalSalt, sanitizeUsagePayload } from "../src/privacy.js";
 
 describe("Privacy & Compliance Red Lines", () => {
   let tempDir: string;
@@ -214,17 +217,32 @@ describe("Privacy & Compliance Red Lines", () => {
     await walk(srcRoot);
     expect(files.length).toBeGreaterThan(5);
 
-    const forbiddenPatterns = [
+    const forbiddenEndpointPatterns = [
       "daily-cloudcode-pa.googleapis.com",
       "cloudcode-pa.googleapis.com",
+    ];
+    const credentialFilePatterns = [
       "application_default_credentials.json",
       "oauth_creds.json",
     ];
 
     for (const f of files) {
       const content = await readFile(f, "utf8");
-      for (const pattern of forbiddenPatterns) {
+      for (const pattern of forbiddenEndpointPatterns) {
         expect(content, `Forbidden reference "${pattern}" in ${f}`).not.toContain(pattern);
+      }
+      if (!f.endsWith("auth-detector.ts")) {
+        for (const pattern of credentialFilePatterns) {
+          expect(content, `Forbidden credential reference "${pattern}" in ${f}`).not.toContain(
+            pattern,
+          );
+        }
+      } else {
+        // auth-detector.ts may only check existsSync/statSync, never readFile/readFileSync
+        expect(content).toContain("existsSync(oauthCredsPath)");
+        expect(content).toContain("existsSync(adcPath)");
+        expect(content).not.toMatch(/readFile(?:Sync)?\s*\(\s*(?:oauthCredsPath|adcPath)/);
+        expect(content).not.toMatch(/createReadStream\s*\(\s*(?:oauthCredsPath|adcPath)/);
       }
     }
   });
@@ -265,5 +283,158 @@ describe("Privacy & Compliance Red Lines", () => {
     ]) {
       expect(serialized).not.toContain(forbidden);
     }
+  });
+
+  it("detectAuthContext NEVER reads credential file contents or exposes env secret values", async () => {
+    const geminiDir = join(tempDir, ".gemini");
+    const gcloudDir = join(tempDir, ".config", "gcloud");
+    await mkdir(geminiDir, { recursive: true });
+    await mkdir(gcloudDir, { recursive: true });
+
+    await writeFile(
+      join(geminiDir, "oauth_creds.json"),
+      JSON.stringify({ refresh_token: "1//SUPER_SECRET_OAUTH_REFRESH_TOKEN" }),
+      "utf8",
+    );
+    await writeFile(
+      join(gcloudDir, "application_default_credentials.json"),
+      JSON.stringify({ client_secret: "SUPER_SECRET_ADC_CLIENT_SECRET" }),
+      "utf8",
+    );
+
+    const ctx = await detectAuthContext({
+      homeDir: tempDir,
+      env: {
+        GEMINI_API_KEY: "AIzaSy_SUPER_SECRET_KEY_VALUE",
+        GOOGLE_CLOUD_PROJECT: "my-secret-gcp-project-id",
+        GOOGLE_APPLICATION_CREDENTIALS: "/tmp/secret-sa-key.json",
+      },
+    });
+
+    const serialized = JSON.stringify(ctx);
+    expect(ctx.has_mixed_auth).toBe(true);
+    expect(ctx.detected_modes).toEqual(["google_oauth", "gcp_adc", "api_key"]);
+    for (const secret of [
+      "SUPER_SECRET_OAUTH_REFRESH_TOKEN",
+      "SUPER_SECRET_ADC_CLIENT_SECRET",
+      "AIzaSy_SUPER_SECRET_KEY_VALUE",
+      "my-secret-gcp-project-id",
+      "/tmp/secret-sa-key.json",
+    ]) {
+      expect(serialized).not.toContain(secret);
+    }
+  });
+
+  it("hashes workspace_dir/cwd and history.jsonl workspaces with .salt while discarding display & raw paths", async () => {
+    const sanitized = sanitizeUsagePayload(
+      {
+        workspace_dir: "/home/alice/top-secret-workspace",
+        cwd: "/home/alice/another-secret-dir",
+        auth_mode: "google_oauth",
+      },
+      "local-test-salt-1234",
+    );
+    expect(sanitized.project_hash).toMatch(/^[a-f0-9]{12}$/);
+    expect(sanitized.auth_mode).toBe("google_oauth");
+    expect(JSON.stringify(sanitized)).not.toContain("top-secret-workspace");
+    expect(JSON.stringify(sanitized)).not.toContain("another-secret-dir");
+
+    const historyPath = join(tempDir, "history.jsonl");
+    await writeFile(
+      historyPath,
+      JSON.stringify({
+        display: "TOP_SECRET_USER_DISPLAY_PROMPT",
+        timestamp: 1764140000000,
+        workspace: "/home/alice/top-secret-workspace",
+        conversationId: "conv-uuid-1",
+      }),
+      "utf8",
+    );
+
+    const index = await buildConversationProjectIndex(historyPath, "local-test-salt-1234");
+    expect(index.get("conv-uuid-1")).toBe(sanitized.project_hash);
+    const indexSerialized = JSON.stringify(Object.fromEntries(index));
+    expect(indexSerialized).not.toContain("TOP_SECRET_USER_DISPLAY_PROMPT");
+    expect(indexSerialized).not.toContain("top-secret-workspace");
+  });
+
+  it("projects cache_read_tokens and thinking_tokens as non-negative ints and uses local salt instead of static defaults", async () => {
+    const sanitized = sanitizeUsagePayload(
+      {
+        ts: "2026-12-01T00:00:00Z",
+        model: "gemini-3.8-flash",
+        input_tokens: 1200.9,
+        cache_read_tokens: { nested: 500, secret: "leak" },
+        thinking_tokens: -42,
+      },
+      "salt-a",
+    );
+    expect(sanitized.input_tokens).toBe(1200);
+    expect(sanitized.cache_read_tokens).toBe(0);
+    expect(sanitized.thinking_tokens).toBe(0);
+
+    const sanitizedValid = sanitizeUsagePayload(
+      {
+        ts: "2026-12-01T00:00:00Z",
+        model: "gemini-3.8-flash",
+        input_tokens: 1000,
+        cache_read_tokens: 5000.7,
+        thinking_tokens: 300.2,
+      },
+      "salt-a",
+    );
+    expect(sanitizedValid.cache_read_tokens).toBe(5000);
+    expect(sanitizedValid.thinking_tokens).toBe(300);
+
+    const otelPath = join(tempDir, "otel.jsonl");
+    await writeFile(
+      otelPath,
+      JSON.stringify({
+        timestamp: "2026-12-01T00:00:00Z",
+        attributes: {
+          "session.id": "same-raw-session-uuid",
+          "gen_ai.request.model": "gemini-3.8-flash",
+          "gen_ai.usage.input_tokens": 1000,
+          "gen_ai.usage.output_tokens": 200,
+        },
+      }) + "\n",
+      "utf8",
+    );
+
+    const r1 = await readGeminiOtelRecords({
+      otelPath,
+      saltPath: join(tempDir, "salt-1"),
+    });
+    resetSaltCache();
+    const r2 = await readGeminiOtelRecords({
+      otelPath,
+      saltPath: join(tempDir, "salt-2"),
+    });
+    expect(r1[0]?.session_hash).not.toBe(r2[0]?.session_hash);
+  });
+
+  it("isolates salt cache by resolved saltPath across config directories in the same process", async () => {
+    const saltPathA = join(tempDir, "cfg-a", ".salt");
+    const saltPathB = join(tempDir, "cfg-b", ".salt");
+    await mkdir(join(tempDir, "cfg-a"), { recursive: true });
+    await mkdir(join(tempDir, "cfg-b"), { recursive: true });
+    await writeFile(saltPathA, "aaaa1111bbbb2222cccc3333dddd4444", "utf8");
+    await writeFile(saltPathB, "9999eeee8888ffff7777000066661111", "utf8");
+
+    // Without calling resetSaltCache() between calls, each saltPath keeps its own cached salt
+    const firstA = await getOrCreateLocalSalt(saltPathA);
+    const firstB = await getOrCreateLocalSalt(saltPathB);
+    expect(firstA).toBe("aaaa1111bbbb2222cccc3333dddd4444");
+    expect(firstB).toBe("9999eeee8888ffff7777000066661111");
+    expect(firstA).not.toBe(firstB);
+
+    // Overwrite disk files and verify per-path cache isolation & targeted reset
+    await writeFile(saltPathA, "11112222333344445555666677778888", "utf8");
+    expect(await getOrCreateLocalSalt(saltPathA)).toBe("aaaa1111bbbb2222cccc3333dddd4444");
+    expect(await getOrCreateLocalSalt(saltPathB)).toBe("9999eeee8888ffff7777000066661111");
+
+    resetSaltCache(saltPathA);
+    expect(await getOrCreateLocalSalt(saltPathA)).toBe("11112222333344445555666677778888");
+    expect(await getOrCreateLocalSalt(saltPathB)).toBe("9999eeee8888ffff7777000066661111");
   });
 });

@@ -1,6 +1,17 @@
 import { readdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
-import { getAgyBrainDir } from "../paths.js";
+import { join, resolve } from "node:path";
+import {
+  getAgyBrainDir,
+  getAgyHistoryPath,
+  isBrainScanDisabledValue,
+} from "../paths.js";
+import {
+  type UsageRecord,
+  getOrCreateLocalSalt,
+  hashProjectPath,
+  sanitizeUsagePayload,
+} from "../privacy.js";
+import type { AuthMode } from "../types.js";
 
 /**
  * Pure structural metadata extracted from an AGY transcript.jsonl.
@@ -85,6 +96,8 @@ export function parseTranscriptLines(
     const role = typeof parsed.role === "string" ? parsed.role.toLowerCase() : "";
     const eventType =
       typeof parsed.type === "string" ? parsed.type.toLowerCase() : "";
+    const source =
+      typeof parsed.source === "string" ? parsed.source.toUpperCase() : "";
 
     if (eventType === "compact" || eventType === "compaction") {
       hasCompactEvent = true;
@@ -92,13 +105,57 @@ export function parseTranscriptLines(
       continue;
     }
 
-    if (role === "user" || eventType === "user_message") {
+    if (
+      role === "user" ||
+      eventType === "user_message" ||
+      eventType === "user_input" ||
+      source === "USER_EXPLICIT"
+    ) {
       userTurns += 1;
       // Human intervention resets autonomous failure streak
       currentStreak = 0;
       currentStreakTool = null;
-    } else if (role === "assistant" || role === "model" || eventType === "assistant_message") {
+    } else if (
+      role === "assistant" ||
+      role === "model" ||
+      eventType === "assistant_message" ||
+      eventType === "planner_response"
+    ) {
       assistantTurns += 1;
+    }
+
+    if (Array.isArray(parsed.tool_calls)) {
+      toolCallCount += parsed.tool_calls.length;
+      for (const tc of parsed.tool_calls) {
+        if (!tc || typeof tc !== "object") {
+          continue;
+        }
+        const tcObj = tc as Record<string, unknown>;
+        const toolName = sanitizeToolCategory(tcObj.tool_name ?? tcObj.name);
+        const failed =
+          tcObj.is_error === true ||
+          tcObj.status === "error" ||
+          tcObj.status === "failed" ||
+          (typeof tcObj.exit_code === "number" && tcObj.exit_code !== 0);
+        if (failed) {
+          toolErrorCount += 1;
+          if (currentStreakTool === toolName) {
+            currentStreak += 1;
+          } else {
+            currentStreak = 1;
+            currentStreakTool = toolName;
+          }
+          if (currentStreak > maxConsecutiveFailures) {
+            maxConsecutiveFailures = currentStreak;
+            maxFailureTool = toolName;
+          }
+        } else {
+          currentStreak = 0;
+          currentStreakTool = null;
+        }
+      }
+    } else if (typeof parsed.tool_calls === "number" && Number.isFinite(parsed.tool_calls)) {
+      toolCallCount += Math.max(0, Math.floor(parsed.tool_calls));
     }
 
     const isToolEvent =
@@ -184,7 +241,9 @@ export interface TranscriptActivityFallback {
   earliest_turn_7d_ms: number | null;
 }
 
-function extractStructuralTimestampMs(parsed: Record<string, unknown>): number | null {
+export function extractStructuralTimestampMs(
+  parsed: Record<string, unknown>,
+): number | null {
   const raw = parsed.created_at ?? parsed.timestamp ?? parsed.ts;
   if (typeof raw === "string") {
     const ms = Date.parse(raw);
@@ -220,7 +279,18 @@ export async function scanTranscriptActivity(options?: {
   nowMs?: number;
   timezone?: string;
 }): Promise<TranscriptActivityFallback> {
-  const brainDir = options?.brainDir ?? getAgyBrainDir();
+  const explicitBrainDir = options?.brainDir;
+  let brainDir: string | null;
+  if (explicitBrainDir !== undefined) {
+    const trimmed = explicitBrainDir.trim();
+    brainDir =
+      trimmed.length === 0 || isBrainScanDisabledValue(trimmed)
+        ? null
+        : resolve(trimmed);
+  } else {
+    brainDir = getAgyBrainDir();
+  }
+
   const nowMs = options?.nowMs ?? Date.now();
   const tz = options?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 
@@ -238,15 +308,17 @@ export async function scanTranscriptActivity(options?: {
   let earliest7d: number | null = null;
 
   let sessionDirs: string[] = [];
-  try {
-    const entries = await readdir(brainDir, { withFileTypes: true });
-    sessionDirs = entries.filter((e) => e.isDirectory()).map((e) => e.name);
-  } catch {
-    sessionDirs = [];
+  if (brainDir !== null) {
+    try {
+      const entries = await readdir(brainDir, { withFileTypes: true });
+      sessionDirs = entries.filter((e) => e.isDirectory()).map((e) => e.name);
+    } catch {
+      sessionDirs = [];
+    }
   }
 
   for (const dirName of sessionDirs) {
-    const transcriptPath = join(brainDir, dirName, ".system_generated", "logs", "transcript.jsonl");
+    const transcriptPath = join(brainDir!, dirName, ".system_generated", "logs", "transcript.jsonl");
     let rawText: string;
     try {
       rawText = await readFile(transcriptPath, "utf8");
@@ -341,5 +413,246 @@ export async function scanTranscriptActivity(options?: {
     },
     earliest_turn_5h_ms: earliest5h,
     earliest_turn_7d_ms: earliest7d,
+  };
+}
+
+/**
+ * Builds a Map<conversationId, project_hash> from AGY history.jsonl.
+ * PRIVACY RED LINE:
+ * - NEVER reads, stores, or returns `display` or any prompt/user text.
+ * - Immediately hashes `workspace` with local `.salt` and discards the raw path.
+ */
+export async function buildConversationProjectIndex(
+  historyPath: string | null,
+  salt: string,
+): Promise<Map<string, string>> {
+  const index = new Map<string, string>();
+  if (!historyPath) {
+    return index;
+  }
+
+  let rawText: string;
+  try {
+    rawText = await readFile(historyPath, "utf8");
+  } catch {
+    return index;
+  }
+
+  for (const line of rawText.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      const convId =
+        typeof parsed.conversationId === "string" ? parsed.conversationId.trim() : "";
+      const workspace =
+        typeof parsed.workspace === "string" ? parsed.workspace.trim() : "";
+      if (convId.length > 0 && workspace.length > 0) {
+        index.set(convId, hashProjectPath(workspace, salt));
+      }
+    } catch {
+      // Skip malformed JSONL lines safely
+    }
+  }
+
+  return index;
+}
+
+export interface CollectTranscriptUsageOptions {
+  brainDir?: string | null;
+  historyPath?: string | null;
+  salt?: string;
+  saltPath?: string;
+  sinceMs?: number;
+  nowMs?: number;
+  authMode?: AuthMode;
+}
+
+export interface TranscriptUsageCollection {
+  records: UsageRecord[];
+  attributed_session_count: number;
+  unattributed_session_count: number;
+}
+
+function firstNonNegInt(...candidates: unknown[]): number {
+  for (const val of candidates) {
+    if (val === null || val === undefined || val === "") {
+      continue;
+    }
+    const n = typeof val === "number" ? val : Number(val);
+    if (Number.isFinite(n) && n >= 0) {
+      return Math.floor(n);
+    }
+  }
+  return 0;
+}
+
+function resolveOptionalPath(
+  explicit: string | null | undefined,
+  fallbackFn: () => string | null,
+): string | null {
+  if (explicit === null) {
+    return null;
+  }
+  if (explicit !== undefined) {
+    const trimmed = explicit.trim();
+    if (trimmed.length === 0 || isBrainScanDisabledValue(trimmed)) {
+      return null;
+    }
+    return resolve(trimmed);
+  }
+  return fallbackFn();
+}
+
+/**
+ * Extracts real token & model usage records from AGY brain transcript.jsonl files
+ * (e.g. PLANNER_RESPONSE events) and attributes each session to its hashed workspace via history.jsonl.
+ * Unattributed derived/subagent sessions receive `project_hash: null` and are counted in `unattributed_session_count`.
+ */
+export async function collectTranscriptUsageRecords(
+  options?: CollectTranscriptUsageOptions,
+): Promise<TranscriptUsageCollection> {
+  const brainDir = resolveOptionalPath(options?.brainDir, getAgyBrainDir);
+  const historyPath = resolveOptionalPath(options?.historyPath, getAgyHistoryPath);
+  const salt = options?.salt ?? (await getOrCreateLocalSalt(options?.saltPath));
+  const nowMs = options?.nowMs ?? Date.now();
+  const sinceMs = options?.sinceMs;
+
+  const projectIndex = await buildConversationProjectIndex(historyPath, salt);
+
+  const records: UsageRecord[] = [];
+  let attributedSessionCount = 0;
+  let unattributedSessionCount = 0;
+
+  if (brainDir === null) {
+    return {
+      records,
+      attributed_session_count: 0,
+      unattributed_session_count: 0,
+    };
+  }
+
+  let sessionDirs: string[] = [];
+  try {
+    const entries = await readdir(brainDir, { withFileTypes: true });
+    sessionDirs = entries.filter((e) => e.isDirectory()).map((e) => e.name);
+  } catch {
+    return {
+      records,
+      attributed_session_count: 0,
+      unattributed_session_count: 0,
+    };
+  }
+
+  for (const sessionId of sessionDirs) {
+    const transcriptPath = join(
+      brainDir,
+      sessionId,
+      ".system_generated",
+      "logs",
+      "transcript.jsonl",
+    );
+    let rawText: string;
+    try {
+      rawText = await readFile(transcriptPath, "utf8");
+    } catch {
+      continue;
+    }
+
+    const projectHash = projectIndex.get(sessionId) ?? null;
+    let sessionHadRecord = false;
+
+    for (const line of rawText.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) {
+        continue;
+      }
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+
+      const tsMs = extractStructuralTimestampMs(parsed);
+      if (tsMs === null || tsMs > nowMs + 60_000) {
+        continue;
+      }
+      if (sinceMs !== undefined && tsMs < sinceMs) {
+        continue;
+      }
+
+      const typeStr = typeof parsed.type === "string" ? parsed.type.toUpperCase() : "";
+      const usageObj =
+        parsed.usage && typeof parsed.usage === "object" && !Array.isArray(parsed.usage)
+          ? (parsed.usage as Record<string, unknown>)
+          : {};
+
+      const rawInput = firstNonNegInt(
+        parsed.input_tokens,
+        usageObj.input_tokens,
+        usageObj.prompt_tokens,
+      );
+      const rawCacheRead = firstNonNegInt(
+        parsed.cache_read_tokens,
+        usageObj.cache_read_tokens,
+        usageObj.cached_content_token_count,
+      );
+      const rawOutput = firstNonNegInt(
+        parsed.output_tokens,
+        usageObj.output_tokens,
+        usageObj.completion_tokens,
+      );
+
+      const totalInput = rawInput + rawCacheRead;
+      if (
+        typeStr !== "PLANNER_RESPONSE" &&
+        totalInput === 0 &&
+        rawOutput === 0
+      ) {
+        continue;
+      }
+      if (totalInput === 0 && rawOutput === 0) {
+        continue;
+      }
+
+      const record = sanitizeUsagePayload(
+        {
+          ts: new Date(tsMs).toISOString(),
+          provider: "antigravity",
+          product: "agy",
+          session_id: sessionId,
+          model: parsed.model ?? usageObj.model ?? "unknown",
+          input_tokens: rawInput,
+          cache_read_tokens: rawCacheRead,
+          output_tokens: rawOutput,
+          thinking_tokens: 0,
+          tool_calls: 0,
+          turn_index: typeof parsed.step_index === "number" ? parsed.step_index : 0,
+          project_hash: projectHash,
+          auth_mode: options?.authMode ?? "unknown",
+        },
+        salt,
+      );
+
+      records.push(record);
+      sessionHadRecord = true;
+    }
+
+    if (sessionHadRecord) {
+      if (projectHash !== null) {
+        attributedSessionCount += 1;
+      } else {
+        unattributedSessionCount += 1;
+      }
+    }
+  }
+
+  return {
+    records,
+    attributed_session_count: attributedSessionCount,
+    unattributed_session_count: unattributedSessionCount,
   };
 }
