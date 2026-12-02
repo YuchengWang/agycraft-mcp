@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0.0",
-  "generated_at": "2026-11-26T03:55:52.857Z",
+  "generated_at": "2026-12-02T05:47:43.080Z",
   "reset_rules": {
     "pt_midnight_timezone": "America/Los_Angeles",
     "rolling_window_hours": 5,
@@ -217,8 +217,8 @@
         "gemini-4-carbon",
         "gemini-4-hydrogen"
       ],
-      "best_strategy": "Monitor `/usage` and `agycraft-mcp` warnings to catch <4,096 cache misses and retry loops early.",
-      "best_strategy_zh": "结合 `/usage` 与 `agycraft-mcp` 及时发现 <4,096 缓存未命中与代理死循环。",
+      "best_strategy": "Monitor `/usage` and `agycraft-mcp` warnings to catch long-session snowballing and retry loops early.",
+      "best_strategy_zh": "结合 `/usage` 与 `agycraft-mcp` 及时发现长会话雪球效应与代理死循环。",
       "verified_at": "2026-11-26T04:00:00.000Z",
       "official_source_url": "https://antigravity.google/docs/cli/credits/"
     }

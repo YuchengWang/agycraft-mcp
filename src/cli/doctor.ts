@@ -9,6 +9,7 @@ import {
   ChannelRegistry,
   loadBundledChannelRegistry,
 } from "../collectors/channel-registry.js";
+import { getLocalizedBehavior, resolveLocale } from "../i18n.js";
 import { getSnapshotsDir } from "../paths.js";
 import {
   queryRollups,
@@ -72,6 +73,7 @@ export interface DoctorOptions {
   authMode?: AuthMode;
   channels?: ChannelsSnapshot | ChannelRegistry;
   nowMs?: number;
+  lang?: string;
 }
 
 export interface DoctorCostOptions {
@@ -342,6 +344,7 @@ export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> 
   const cwd = options?.cwd ?? process.cwd();
   const home = options?.homeDir ?? homedir();
   const env = options?.env ?? process.env;
+  const locale = resolveLocale(options?.lang, env);
   const registry =
     options?.channels instanceof ChannelRegistry
       ? options.channels
@@ -610,7 +613,7 @@ export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> 
   const estimatedRuleTokens = Math.ceil(totalRuleBytes / 4);
   if (estimatedRuleTokens > 3000) {
     const channelHint = activeChannel
-      ? ` Active channel (${activeChannel.channelId}): ${activeChannel.definition.recommended_behaviors.kv_cache_guidance}`
+      ? ` Active channel (${activeChannel.channelId}): ${getLocalizedBehavior(activeChannel.definition.recommended_behaviors, "kv_cache_guidance", locale) ?? activeChannel.definition.recommended_behaviors.kv_cache_guidance}`
       : "";
     checks.push({
       id: "global_rules_bloat",
@@ -666,7 +669,7 @@ export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> 
       ...(has429
         ? {
             fix_hint: activeChannel
-              ? `429 rate limits detected in last 5h (${activeChannel.channelId}): ${activeChannel.definition.recommended_behaviors.throttling_guidance}`
+              ? `429 rate limits detected in last 5h (${activeChannel.channelId}): ${getLocalizedBehavior(activeChannel.definition.recommended_behaviors, "throttling_guidance", locale) ?? activeChannel.definition.recommended_behaviors.throttling_guidance}`
               : "429 rate limits detected in last 5h. Run `npx agycraft-mcp preflight` to inspect live upstream status.json.",
           }
         : {}),

@@ -2,6 +2,11 @@ import type {
   ChannelRegistry,
   CompiledAuthChannel,
 } from "../collectors/channel-registry.js";
+import {
+  getLocalizedBehavior,
+  localizeDiagnosisEntry,
+  type SupportedLocale,
+} from "../i18n.js";
 import type {
   AuthContext,
   AuthMode,
@@ -248,19 +253,22 @@ export function applyChannelPrescription(params: {
   chosen: DiagnosisEntry;
   resolvedChannel: string;
   registry: ChannelRegistry;
+  locale?: SupportedLocale;
 }): DiagnosisEntry {
-  const { chosen, resolvedChannel, registry } = params;
+  const { chosen, resolvedChannel, registry, locale = "en" } = params;
   const variant = findChannelVariant(chosen, resolvedChannel, registry);
   if (variant) {
+    const localizedVariant = localizeDiagnosisEntry(variant, locale);
+    const localizedChosen = localizeDiagnosisEntry(chosen, locale);
     return {
-      ...chosen,
-      title: variant.title ?? chosen.title,
-      root_cause: variant.root_cause ?? chosen.root_cause,
-      steps: variant.steps ?? chosen.steps,
-      commands: variant.commands ?? chosen.commands,
-      verify_command: variant.verify_command ?? chosen.verify_command,
-      dont_dos: variant.dont_dos ?? chosen.dont_dos,
-      deep_link: variant.deep_link ?? chosen.deep_link,
+      ...localizedChosen,
+      title: localizedVariant.title ?? localizedChosen.title,
+      root_cause: localizedVariant.root_cause ?? localizedChosen.root_cause,
+      steps: localizedVariant.steps ?? localizedChosen.steps,
+      commands: localizedVariant.commands ?? localizedChosen.commands,
+      verify_command: localizedVariant.verify_command ?? localizedChosen.verify_command,
+      dont_dos: localizedVariant.dont_dos ?? localizedChosen.dont_dos,
+      deep_link: localizedVariant.deep_link ?? localizedChosen.deep_link,
     };
   }
 
@@ -281,23 +289,40 @@ export function applyChannelPrescription(params: {
     return chosen;
   }
 
+  const localizedChosen = localizeDiagnosisEntry(chosen, locale);
   const behaviors = channel.definition.recommended_behaviors;
   const policy = channel.definition.quota_reset_policy;
   const isoCommands = buildIsolationCommands(channel);
+  const displayName =
+    locale === "zh" && channel.definition.display_name_zh
+      ? channel.definition.display_name_zh
+      : channel.definition.display_name;
+  const throttlingGuidance =
+    getLocalizedBehavior(behaviors, "throttling_guidance", locale) ?? behaviors.throttling_guidance;
+  const kvCacheGuidance =
+    getLocalizedBehavior(behaviors, "kv_cache_guidance", locale) ?? behaviors.kv_cache_guidance;
+  const backgroundSpendGuidance = getLocalizedBehavior(
+    behaviors,
+    "background_spend_guidance",
+    locale,
+  );
 
-  if (chosen.domain === "quota") {
+  if (localizedChosen.domain === "quota") {
     if (policy.window_type === "rolling_5h_7d") {
       // Consumer OAuth track: strip any cloud-billing / gcloud / AI Studio cross-contamination
-      const cleanSteps = chosen.steps.filter(
+      const cleanSteps = localizedChosen.steps.filter(
         (s) => !/gcloud|aiplatform|cloud\s*billing|aistudio\.google\.com/i.test(s),
       );
       return {
-        ...chosen,
-        root_cause: `Shared ${policy.window_type} quota bucket exhausted or entitlement desync on ${channel.definition.display_name}. ${behaviors.throttling_guidance}`,
+        ...localizedChosen,
+        root_cause:
+          locale === "zh"
+            ? `${displayName} 的 ${policy.window_type} 共享配额桶已耗尽或权益失步。${throttlingGuidance}`
+            : `Shared ${policy.window_type} quota bucket exhausted or entitlement desync on ${displayName}. ${throttlingGuidance}`,
         steps:
           cleanSteps.length > 0
             ? cleanSteps
-            : [behaviors.throttling_guidance, behaviors.kv_cache_guidance],
+            : [throttlingGuidance, kvCacheGuidance],
         commands: isoCommands,
         verify_command: behaviors.verify_command,
       };
@@ -305,40 +330,55 @@ export function applyChannelPrescription(params: {
 
     // Non-rolling-5h channels (Vertex ADC, Gemini API Key, Vertex Express, custom OIDC/WIF, etc.)
     const steps = [
-      behaviors.throttling_guidance,
-      behaviors.kv_cache_guidance,
-      ...(behaviors.background_spend_guidance ? [behaviors.background_spend_guidance] : []),
+      throttlingGuidance,
+      kvCacheGuidance,
+      ...(backgroundSpendGuidance ? [backgroundSpendGuidance] : []),
     ];
     return {
-      ...chosen,
-      title: `429 Rate Limit / Quota Exhausted (${channel.definition.display_name})`,
-      root_cause: `${channel.definition.display_name} (${channel.definition.billing_model}, window: ${policy.window_type}): ${behaviors.throttling_guidance}`,
+      ...localizedChosen,
+      title:
+        locale === "zh"
+          ? `429 限流 / 配额耗尽（${displayName}）`
+          : `429 Rate Limit / Quota Exhausted (${displayName})`,
+      root_cause: `${displayName} (${channel.definition.billing_model}, ${policy.window_type}): ${throttlingGuidance}`,
       steps,
       commands: isoCommands,
       verify_command: behaviors.verify_command,
       dont_dos: [
-        "Do NOT apply consumer OAuth shared-bucket onboarding resets to this auth channel.",
-        ...chosen.dont_dos.filter(
+        locale === "zh"
+          ? "不要对该认证通道执行个人 OAuth 共享配额桶的 Reset Onboarding 重置操作。"
+          : "Do NOT apply consumer OAuth shared-bucket onboarding resets to this auth channel.",
+        ...localizedChosen.dont_dos.filter(
           (d) => !/reset\s*onboarding|5h\/7d/i.test(d),
         ),
       ],
     };
   }
 
-  if (chosen.domain === "auth") {
+  if (localizedChosen.domain === "auth") {
     return {
-      ...chosen,
-      title: `401/403 Auth & Entitlement Mismatch (${channel.definition.display_name})`,
-      root_cause: `Authentication or entitlement mismatch on ${channel.definition.display_name}. Ensure conflicting credentials from other channels are unset.`,
+      ...localizedChosen,
+      title:
+        locale === "zh"
+          ? `401/403 认证与权益不匹配（${displayName}）`
+          : `401/403 Auth & Entitlement Mismatch (${displayName})`,
+      root_cause:
+        locale === "zh"
+          ? `${displayName} 存在认证或权益不匹配，请确认已清理其他通道的冲突环境变量。`
+          : `Authentication or entitlement mismatch on ${displayName}. Ensure conflicting credentials from other channels are unset.`,
       steps: [
-        `Isolate environment variables for ${channel.definition.display_name}.`,
-        behaviors.throttling_guidance,
-        `Verify connectivity with: ${behaviors.verify_command}`,
+        locale === "zh"
+          ? `为 ${displayName} 隔离冲突环境变量。`
+          : `Isolate environment variables for ${displayName}.`,
+        throttlingGuidance,
+        locale === "zh"
+          ? `运行校验命令确认连通性：${behaviors.verify_command}`
+          : `Verify connectivity with: ${behaviors.verify_command}`,
       ],
       commands: isoCommands,
       verify_command: behaviors.verify_command,
     };
   }
 
-  return chosen;
+  return localizedChosen;
 }

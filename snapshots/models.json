@@ -1,10 +1,12 @@
 {
   "schema_version": "1.0.0",
   "catalog_revision": 1,
-  "generated_at": "2026-11-26T03:55:52.857Z",
+  "generated_at": "2026-12-02T05:47:43.080Z",
   "normalization_rules": {
     "rules_version": 1,
-    "placeholder_prefixes": ["MODEL_PLACEHOLDER_"],
+    "placeholder_prefixes": [
+      "MODEL_PLACEHOLDER_"
+    ],
     "enum_mappings": {
       "MODEL_TIER_FLASH_LITE": "gemini-3.5-flash-lite",
       "SIR_FLASH_LITE": "gemini-3.5-flash-lite",
@@ -14,26 +16,109 @@
       "^(?:projects/[^/]+/locations/[^/]+/(?:publishers/[^/]+/)?models/|publishers/[^/]+/models/|models/)"
     ],
     "suffix_strip_patterns": [
-      { "pattern": "-tiered-([a-z0-9-]+)$", "capture_thinking_tier_group": 1 },
-      { "pattern": "-(low|medium|high|xhigh)$", "capture_thinking_tier_group": 1 },
-      { "pattern": "(?:@|-)\\d{8}$" },
-      { "pattern": "-preview(?:-\\d{2}-\\d{2})?$" },
-      { "pattern": "-sonar$" }
+      {
+        "pattern": "-tiered-([a-z0-9-]+)$",
+        "capture_thinking_tier_group": 1
+      },
+      {
+        "pattern": "-(low|medium|high|xhigh)$",
+        "capture_thinking_tier_group": 1
+      },
+      {
+        "pattern": "(?:@|-)\\d{8}$"
+      },
+      {
+        "pattern": "-preview(?:-\\d{2}-\\d{2})?$"
+      },
+      {
+        "pattern": "-sonar$"
+      }
     ],
     "version_format_rules": [
-      { "pattern": "^(gemini-(?:omni-)?)(\\d+)-(\\d+)(?=-|$)", "replace": "$1$2.$3" },
-      { "pattern": "^(claude-(?:[a-z]+-)?)(\\d+)\\.(\\d+)(?=-|$)", "replace": "$1$2-$3" }
+      {
+        "pattern": "^(gemini-(?:omni-)?)(\\d+)-(\\d+)(?=-|$)",
+        "replace": "$1$2.$3"
+      },
+      {
+        "pattern": "^(claude-(?:[a-z]+-)?)(\\d+)\\.(\\d+)(?=-|$)",
+        "replace": "$1$2-$3"
+      }
     ],
     "fallback_pricing": {
-      "default": { "input_per_1m_usd": 1.25, "cached_ratio": 0.25, "output_per_1m_usd": 10.0, "tier": "medium" },
+      "default": {
+        "input_per_1m_usd": 1.25,
+        "cached_ratio": 0.25,
+        "output_per_1m_usd": 10,
+        "tier": "medium"
+      },
       "rules": [
-        { "match_any": ["opus"], "input_per_1m_usd": 15.0, "cached_ratio": 0.1, "output_per_1m_usd": 75.0, "tier": "high" },
-        { "match_any": ["haiku"], "input_per_1m_usd": 0.8, "cached_ratio": 0.1, "output_per_1m_usd": 4.0, "tier": "low" },
-        { "match_any": ["claude", "sonnet"], "input_per_1m_usd": 3.0, "cached_ratio": 0.1, "output_per_1m_usd": 15.0, "tier": "medium" },
-        { "match_any": ["flash-lite", "lite"], "input_per_1m_usd": 0.1, "cached_ratio": 0.25, "output_per_1m_usd": 0.4, "tier": "low" },
-        { "match_any": ["flash", "hydrogen"], "input_per_1m_usd": 0.3, "cached_ratio": 0.25, "output_per_1m_usd": 2.5, "tier": "low" },
-        { "match_any": ["neon", "carbon"], "input_per_1m_usd": 2.0, "cached_ratio": 0.25, "output_per_1m_usd": 12.0, "tier": "high" },
-        { "match_any": ["pro"], "input_per_1m_usd": 1.25, "cached_ratio": 0.25, "output_per_1m_usd": 10.0, "tier": "high" }
+        {
+          "match_any": [
+            "opus"
+          ],
+          "input_per_1m_usd": 15,
+          "cached_ratio": 0.1,
+          "output_per_1m_usd": 75,
+          "tier": "high"
+        },
+        {
+          "match_any": [
+            "haiku"
+          ],
+          "input_per_1m_usd": 0.8,
+          "cached_ratio": 0.1,
+          "output_per_1m_usd": 4,
+          "tier": "low"
+        },
+        {
+          "match_any": [
+            "claude",
+            "sonnet"
+          ],
+          "input_per_1m_usd": 3,
+          "cached_ratio": 0.1,
+          "output_per_1m_usd": 15,
+          "tier": "medium"
+        },
+        {
+          "match_any": [
+            "flash-lite",
+            "lite"
+          ],
+          "input_per_1m_usd": 0.1,
+          "cached_ratio": 0.25,
+          "output_per_1m_usd": 0.4,
+          "tier": "low"
+        },
+        {
+          "match_any": [
+            "flash",
+            "hydrogen"
+          ],
+          "input_per_1m_usd": 0.3,
+          "cached_ratio": 0.25,
+          "output_per_1m_usd": 2.5,
+          "tier": "low"
+        },
+        {
+          "match_any": [
+            "neon",
+            "carbon"
+          ],
+          "input_per_1m_usd": 2,
+          "cached_ratio": 0.25,
+          "output_per_1m_usd": 12,
+          "tier": "high"
+        },
+        {
+          "match_any": [
+            "pro"
+          ],
+          "input_per_1m_usd": 1.25,
+          "cached_ratio": 0.25,
+          "output_per_1m_usd": 10,
+          "tier": "high"
+        }
       ]
     }
   },
@@ -170,6 +255,41 @@
         "https://aistudio.google.com/docs/pricing",
         "https://antigravity.google/docs/models/"
       ],
+      "channels": {
+        "google_oauth": {
+          "available": true,
+          "lifecycle": "active",
+          "billing_mode": "shared_bucket",
+          "missing_streak": 0
+        },
+        "gemini_api_key": {
+          "available": true,
+          "lifecycle": "active",
+          "billing_mode": "tiered_api_key",
+          "missing_streak": 0
+        },
+        "gcp_vertex_adc": {
+          "available": true,
+          "lifecycle": "active",
+          "billing_mode": "payg_credit",
+          "vertex_model_id": "publishers/google/models/gemini-4-carbon",
+          "locations": [
+            "global",
+            "us-central1"
+          ],
+          "missing_streak": 0
+        },
+        "vertex_express_key": {
+          "available": true,
+          "lifecycle": "active",
+          "billing_mode": "express_trial_90d",
+          "vertex_model_id": "publishers/google/models/gemini-4-carbon",
+          "locations": [
+            "global"
+          ],
+          "missing_streak": 0
+        }
+      },
       "verified_at": "2026-11-26T04:00:00.000Z"
     },
     {
@@ -295,6 +415,41 @@
         "https://antigravity.google/docs/models/",
         "https://antigravity.google/docs/changelog"
       ],
+      "channels": {
+        "google_oauth": {
+          "available": true,
+          "lifecycle": "active",
+          "billing_mode": "shared_bucket",
+          "missing_streak": 0
+        },
+        "gemini_api_key": {
+          "available": true,
+          "lifecycle": "active",
+          "billing_mode": "tiered_api_key",
+          "missing_streak": 0
+        },
+        "gcp_vertex_adc": {
+          "available": true,
+          "lifecycle": "active",
+          "billing_mode": "payg_credit",
+          "vertex_model_id": "publishers/google/models/gemini-4-neon",
+          "locations": [
+            "global",
+            "us-central1"
+          ],
+          "missing_streak": 0
+        },
+        "vertex_express_key": {
+          "available": true,
+          "lifecycle": "active",
+          "billing_mode": "express_trial_90d",
+          "vertex_model_id": "publishers/google/models/gemini-4-neon",
+          "locations": [
+            "global"
+          ],
+          "missing_streak": 0
+        }
+      },
       "verified_at": "2026-11-26T04:00:00.000Z"
     },
     {
@@ -411,6 +566,42 @@
         "https://aistudio.google.com/docs/models#gemini-4",
         "https://antigravity.google/docs/models/"
       ],
+      "channels": {
+        "google_oauth": {
+          "available": true,
+          "lifecycle": "active",
+          "billing_mode": "shared_bucket",
+          "missing_streak": 0
+        },
+        "gemini_api_key": {
+          "available": true,
+          "lifecycle": "active",
+          "billing_mode": "tiered_api_key",
+          "missing_streak": 0
+        },
+        "gcp_vertex_adc": {
+          "available": true,
+          "lifecycle": "active",
+          "billing_mode": "payg_credit",
+          "vertex_model_id": "publishers/google/models/gemini-4-hydrogen",
+          "locations": [
+            "global",
+            "us-central1",
+            "europe-west1"
+          ],
+          "missing_streak": 0
+        },
+        "vertex_express_key": {
+          "available": true,
+          "lifecycle": "active",
+          "billing_mode": "express_trial_90d",
+          "vertex_model_id": "publishers/google/models/gemini-4-hydrogen",
+          "locations": [
+            "global"
+          ],
+          "missing_streak": 0
+        }
+      },
       "verified_at": "2026-11-26T04:00:00.000Z",
       "aliases": [
         "agy-hydrogen"
@@ -649,6 +840,42 @@
         "https://aistudio.google.com/docs/models#all-gemini-3-models",
         "https://antigravity.google/docs/models/"
       ],
+      "channels": {
+        "google_oauth": {
+          "available": false,
+          "lifecycle": "deprecated",
+          "billing_mode": "shared_bucket",
+          "missing_streak": 0,
+          "notes": "Leaving Antigravity UI on Nov 30, 2026; migrate to gemini-4-hydrogen."
+        },
+        "gemini_api_key": {
+          "available": true,
+          "lifecycle": "active",
+          "billing_mode": "tiered_api_key",
+          "missing_streak": 0
+        },
+        "gcp_vertex_adc": {
+          "available": true,
+          "lifecycle": "active",
+          "billing_mode": "payg_credit",
+          "vertex_model_id": "publishers/google/models/gemini-3.8-flash",
+          "locations": [
+            "global",
+            "us-central1"
+          ],
+          "missing_streak": 0
+        },
+        "vertex_express_key": {
+          "available": true,
+          "lifecycle": "active",
+          "billing_mode": "express_trial_90d",
+          "vertex_model_id": "publishers/google/models/gemini-3.8-flash",
+          "locations": [
+            "global"
+          ],
+          "missing_streak": 0
+        }
+      },
       "verified_at": "2026-11-26T04:00:00.000Z",
       "aliases": [
         "gemini-3-8-flash",
@@ -854,6 +1081,41 @@
       "official_source_urls": [
         "https://aistudio.google.com/docs/models#all-gemini-3-models"
       ],
+      "channels": {
+        "google_oauth": {
+          "available": true,
+          "lifecycle": "active",
+          "billing_mode": "shared_bucket",
+          "missing_streak": 0
+        },
+        "gemini_api_key": {
+          "available": true,
+          "lifecycle": "active",
+          "billing_mode": "tiered_api_key",
+          "missing_streak": 0
+        },
+        "gcp_vertex_adc": {
+          "available": true,
+          "lifecycle": "active",
+          "billing_mode": "payg_credit",
+          "vertex_model_id": "publishers/google/models/gemini-3.5-flash-lite",
+          "locations": [
+            "global",
+            "us-central1"
+          ],
+          "missing_streak": 0
+        },
+        "vertex_express_key": {
+          "available": true,
+          "lifecycle": "active",
+          "billing_mode": "express_trial_90d",
+          "vertex_model_id": "publishers/google/models/gemini-3.5-flash-lite",
+          "locations": [
+            "global"
+          ],
+          "missing_streak": 0
+        }
+      },
       "verified_at": "2026-11-26T04:00:00.000Z",
       "aliases": [
         "gemini-3-5-flash-lite",
@@ -1491,12 +1753,14 @@
         "output_per_1m_usd": 0.4,
         "cached_input_per_1m_usd": 0.025,
         "thinking_billed_as_output": false,
-        "currency": "USD"
+        "currency": "USD",
+        "notes": "Removed historical SKU: $0.1/1M input, $0.4/1M output, $0.025/1M cached input."
       },
       "quota_profile": {
         "shared_bucket_cost_tier": "low",
         "relative_weight": 0.3,
-        "bucket_name": "legacy-2.0"
+        "bucket_name": "legacy-2.0",
+        "notes": "Provider quota bucket: legacy-2.0 (weight 0.3)."
       },
       "availability": {
         "products": [
@@ -1516,7 +1780,23 @@
       "official_source_urls": [
         "https://aistudio.google.com/docs/models"
       ],
-      "verified_at": "2026-12-01T00:00:00.000Z"
+      "verified_at": "2026-12-01T00:00:00.000Z",
+      "task_fit": {
+        "architecture": 2,
+        "multi_file_execution": 3,
+        "long_context": 4,
+        "batch_api": 5,
+        "quick_qa": 5
+      },
+      "orchestrator_pairings": [],
+      "history": [
+        {
+          "date": "2026-06-01",
+          "change_type": "removed",
+          "summary": "Gemini 2.0 Flash (removed) catalog entry.",
+          "official_source_url": "https://aistudio.google.com/docs/models"
+        }
+      ]
     },
     {
       "id": "gemini-2.0-flash-lite",
@@ -1543,7 +1823,7 @@
         ],
         "implicit_cache_min_tokens": 0,
         "speed_tier": "ultra-fast",
-        "reasoning_tier": "lite",
+        "reasoning_tier": "lightweight",
         "modalities_in": [
           "text",
           "image"
@@ -1559,12 +1839,14 @@
         "output_per_1m_usd": 0.3,
         "cached_input_per_1m_usd": 0.01875,
         "thinking_billed_as_output": false,
-        "currency": "USD"
+        "currency": "USD",
+        "notes": "Removed historical SKU: $0.075/1M input, $0.3/1M output, $0.01875/1M cached input."
       },
       "quota_profile": {
         "shared_bucket_cost_tier": "low",
         "relative_weight": 0.2,
-        "bucket_name": "legacy-2.0"
+        "bucket_name": "legacy-2.0",
+        "notes": "Provider quota bucket: legacy-2.0 (weight 0.2)."
       },
       "availability": {
         "products": [
@@ -1584,7 +1866,23 @@
       "official_source_urls": [
         "https://aistudio.google.com/docs/models"
       ],
-      "verified_at": "2026-12-01T00:00:00.000Z"
+      "verified_at": "2026-12-01T00:00:00.000Z",
+      "task_fit": {
+        "architecture": 2,
+        "multi_file_execution": 3,
+        "long_context": 4,
+        "batch_api": 5,
+        "quick_qa": 5
+      },
+      "orchestrator_pairings": [],
+      "history": [
+        {
+          "date": "2026-06-01",
+          "change_type": "removed",
+          "summary": "Gemini 2.0 Flash-Lite (removed) catalog entry.",
+          "official_source_url": "https://aistudio.google.com/docs/models"
+        }
+      ]
     },
     {
       "id": "gemini-1.5-pro",
@@ -1630,12 +1928,14 @@
         "output_per_1m_usd": 5,
         "cached_input_per_1m_usd": 0.3125,
         "thinking_billed_as_output": false,
-        "currency": "USD"
+        "currency": "USD",
+        "notes": "Removed historical SKU: $1.25/1M input, $5/1M output, $0.3125/1M cached input."
       },
       "quota_profile": {
         "shared_bucket_cost_tier": "high",
         "relative_weight": 2,
-        "bucket_name": "legacy-1.5"
+        "bucket_name": "legacy-1.5",
+        "notes": "Provider quota bucket: legacy-1.5 (weight 2)."
       },
       "availability": {
         "products": [
@@ -1655,7 +1955,23 @@
       "official_source_urls": [
         "https://aistudio.google.com/docs/models"
       ],
-      "verified_at": "2026-12-01T00:00:00.000Z"
+      "verified_at": "2026-12-01T00:00:00.000Z",
+      "task_fit": {
+        "architecture": 4,
+        "multi_file_execution": 4,
+        "long_context": 4,
+        "batch_api": 3,
+        "quick_qa": 3
+      },
+      "orchestrator_pairings": [],
+      "history": [
+        {
+          "date": "2025-09-29",
+          "change_type": "removed",
+          "summary": "Gemini 1.5 Pro (removed) catalog entry.",
+          "official_source_url": "https://aistudio.google.com/docs/models"
+        }
+      ]
     },
     {
       "id": "gemini-1.5-flash",
@@ -1700,12 +2016,14 @@
         "output_per_1m_usd": 0.3,
         "cached_input_per_1m_usd": 0.01875,
         "thinking_billed_as_output": false,
-        "currency": "USD"
+        "currency": "USD",
+        "notes": "Removed historical SKU: $0.075/1M input, $0.3/1M output, $0.01875/1M cached input."
       },
       "quota_profile": {
         "shared_bucket_cost_tier": "low",
         "relative_weight": 0.25,
-        "bucket_name": "legacy-1.5"
+        "bucket_name": "legacy-1.5",
+        "notes": "Provider quota bucket: legacy-1.5 (weight 0.25)."
       },
       "availability": {
         "products": [
@@ -1725,7 +2043,23 @@
       "official_source_urls": [
         "https://aistudio.google.com/docs/models"
       ],
-      "verified_at": "2026-12-01T00:00:00.000Z"
+      "verified_at": "2026-12-01T00:00:00.000Z",
+      "task_fit": {
+        "architecture": 2,
+        "multi_file_execution": 3,
+        "long_context": 4,
+        "batch_api": 5,
+        "quick_qa": 5
+      },
+      "orchestrator_pairings": [],
+      "history": [
+        {
+          "date": "2025-09-29",
+          "change_type": "removed",
+          "summary": "Gemini 1.5 Flash (removed) catalog entry.",
+          "official_source_url": "https://aistudio.google.com/docs/models"
+        }
+      ]
     },
     {
       "id": "claude-sonnet-5-5",
@@ -1771,12 +2105,14 @@
         "output_per_1m_usd": 15,
         "cached_input_per_1m_usd": 0.3,
         "thinking_billed_as_output": true,
-        "currency": "USD"
+        "currency": "USD",
+        "notes": "Official API pricing: $3/1M input, $15/1M output, $0.3/1M cached input."
       },
       "quota_profile": {
         "shared_bucket_cost_tier": "medium",
         "relative_weight": 1.5,
-        "bucket_name": "anthropic-sonnet"
+        "bucket_name": "anthropic-sonnet",
+        "notes": "Provider quota bucket: anthropic-sonnet (weight 1.5)."
       },
       "availability": {
         "products": [
@@ -1800,7 +2136,23 @@
       "official_source_urls": [
         "https://docs.anthropic.com/en/docs/about-claude/models"
       ],
-      "verified_at": "2026-12-01T00:00:00.000Z"
+      "verified_at": "2026-12-01T00:00:00.000Z",
+      "task_fit": {
+        "architecture": 4,
+        "multi_file_execution": 4,
+        "long_context": 4,
+        "batch_api": 5,
+        "quick_qa": 5
+      },
+      "orchestrator_pairings": [],
+      "history": [
+        {
+          "date": "2026-12-01",
+          "change_type": "added",
+          "summary": "Claude Sonnet 5.5 (active) catalog entry.",
+          "official_source_url": "https://docs.anthropic.com/en/docs/about-claude/models"
+        }
+      ]
     },
     {
       "id": "claude-sonnet-4-5",
@@ -1846,12 +2198,14 @@
         "output_per_1m_usd": 15,
         "cached_input_per_1m_usd": 0.3,
         "thinking_billed_as_output": true,
-        "currency": "USD"
+        "currency": "USD",
+        "notes": "Official API pricing: $3/1M input, $15/1M output, $0.3/1M cached input."
       },
       "quota_profile": {
         "shared_bucket_cost_tier": "medium",
         "relative_weight": 1.5,
-        "bucket_name": "anthropic-sonnet"
+        "bucket_name": "anthropic-sonnet",
+        "notes": "Provider quota bucket: anthropic-sonnet (weight 1.5)."
       },
       "availability": {
         "products": [
@@ -1874,7 +2228,23 @@
       "official_source_urls": [
         "https://docs.anthropic.com/en/docs/about-claude/models"
       ],
-      "verified_at": "2026-12-01T00:00:00.000Z"
+      "verified_at": "2026-12-01T00:00:00.000Z",
+      "task_fit": {
+        "architecture": 4,
+        "multi_file_execution": 4,
+        "long_context": 4,
+        "batch_api": 5,
+        "quick_qa": 5
+      },
+      "orchestrator_pairings": [],
+      "history": [
+        {
+          "date": "2026-12-01",
+          "change_type": "added",
+          "summary": "Claude Sonnet 4.5 (active) catalog entry.",
+          "official_source_url": "https://docs.anthropic.com/en/docs/about-claude/models"
+        }
+      ]
     },
     {
       "id": "claude-opus-4-6",
@@ -1903,7 +2273,7 @@
         ],
         "implicit_cache_min_tokens": 1024,
         "speed_tier": "deliberate",
-        "reasoning_tier": "flagship",
+        "reasoning_tier": "frontier",
         "modalities_in": [
           "text",
           "image",
@@ -1920,12 +2290,14 @@
         "output_per_1m_usd": 75,
         "cached_input_per_1m_usd": 1.5,
         "thinking_billed_as_output": true,
-        "currency": "USD"
+        "currency": "USD",
+        "notes": "Official API pricing: $15/1M input, $75/1M output, $1.5/1M cached input."
       },
       "quota_profile": {
         "shared_bucket_cost_tier": "high",
         "relative_weight": 5,
-        "bucket_name": "anthropic-opus"
+        "bucket_name": "anthropic-opus",
+        "notes": "Provider quota bucket: anthropic-opus (weight 5)."
       },
       "availability": {
         "products": [
@@ -1948,7 +2320,23 @@
       "official_source_urls": [
         "https://docs.anthropic.com/en/docs/about-claude/models"
       ],
-      "verified_at": "2026-12-01T00:00:00.000Z"
+      "verified_at": "2026-12-01T00:00:00.000Z",
+      "task_fit": {
+        "architecture": 4,
+        "multi_file_execution": 4,
+        "long_context": 4,
+        "batch_api": 3,
+        "quick_qa": 3
+      },
+      "orchestrator_pairings": [],
+      "history": [
+        {
+          "date": "2026-12-01",
+          "change_type": "added",
+          "summary": "Claude Opus 4.6 (active) catalog entry.",
+          "official_source_url": "https://docs.anthropic.com/en/docs/about-claude/models"
+        }
+      ]
     },
     {
       "id": "claude-haiku-4-5",
@@ -1992,12 +2380,14 @@
         "output_per_1m_usd": 4,
         "cached_input_per_1m_usd": 0.08,
         "thinking_billed_as_output": true,
-        "currency": "USD"
+        "currency": "USD",
+        "notes": "Official API pricing: $0.8/1M input, $4/1M output, $0.08/1M cached input."
       },
       "quota_profile": {
         "shared_bucket_cost_tier": "low",
         "relative_weight": 0.5,
-        "bucket_name": "anthropic-haiku"
+        "bucket_name": "anthropic-haiku",
+        "notes": "Provider quota bucket: anthropic-haiku (weight 0.5)."
       },
       "availability": {
         "products": [
@@ -2022,7 +2412,23 @@
       "official_source_urls": [
         "https://docs.anthropic.com/en/docs/about-claude/models"
       ],
-      "verified_at": "2026-12-01T00:00:00.000Z"
+      "verified_at": "2026-12-01T00:00:00.000Z",
+      "task_fit": {
+        "architecture": 2,
+        "multi_file_execution": 3,
+        "long_context": 4,
+        "batch_api": 5,
+        "quick_qa": 5
+      },
+      "orchestrator_pairings": [],
+      "history": [
+        {
+          "date": "2026-12-01",
+          "change_type": "added",
+          "summary": "Claude Haiku 4.5 (active) catalog entry.",
+          "official_source_url": "https://docs.anthropic.com/en/docs/about-claude/models"
+        }
+      ]
     },
     {
       "id": "claude-3-7-sonnet",
@@ -2067,12 +2473,14 @@
         "output_per_1m_usd": 15,
         "cached_input_per_1m_usd": 0.3,
         "thinking_billed_as_output": true,
-        "currency": "USD"
+        "currency": "USD",
+        "notes": "Official API pricing: $3/1M input, $15/1M output, $0.3/1M cached input."
       },
       "quota_profile": {
         "shared_bucket_cost_tier": "medium",
         "relative_weight": 1.5,
-        "bucket_name": "anthropic-legacy"
+        "bucket_name": "anthropic-legacy",
+        "notes": "Provider quota bucket: anthropic-legacy (weight 1.5)."
       },
       "availability": {
         "products": [
@@ -2091,7 +2499,23 @@
       "official_source_urls": [
         "https://docs.anthropic.com/en/docs/about-claude/models"
       ],
-      "verified_at": "2026-12-01T00:00:00.000Z"
+      "verified_at": "2026-12-01T00:00:00.000Z",
+      "task_fit": {
+        "architecture": 4,
+        "multi_file_execution": 4,
+        "long_context": 4,
+        "batch_api": 5,
+        "quick_qa": 5
+      },
+      "orchestrator_pairings": [],
+      "history": [
+        {
+          "date": "2026-06-01",
+          "change_type": "deprecated",
+          "summary": "Claude 3.7 Sonnet (deprecated) catalog entry.",
+          "official_source_url": "https://docs.anthropic.com/en/docs/about-claude/models"
+        }
+      ]
     },
     {
       "id": "claude-3-5-sonnet",
@@ -2134,12 +2558,14 @@
         "output_per_1m_usd": 15,
         "cached_input_per_1m_usd": 0.3,
         "thinking_billed_as_output": false,
-        "currency": "USD"
+        "currency": "USD",
+        "notes": "Official API pricing: $3/1M input, $15/1M output, $0.3/1M cached input."
       },
       "quota_profile": {
         "shared_bucket_cost_tier": "medium",
         "relative_weight": 1.5,
-        "bucket_name": "anthropic-legacy"
+        "bucket_name": "anthropic-legacy",
+        "notes": "Provider quota bucket: anthropic-legacy (weight 1.5)."
       },
       "availability": {
         "products": [
@@ -2158,7 +2584,23 @@
       "official_source_urls": [
         "https://docs.anthropic.com/en/docs/about-claude/models"
       ],
-      "verified_at": "2026-12-01T00:00:00.000Z"
+      "verified_at": "2026-12-01T00:00:00.000Z",
+      "task_fit": {
+        "architecture": 4,
+        "multi_file_execution": 4,
+        "long_context": 4,
+        "batch_api": 5,
+        "quick_qa": 5
+      },
+      "orchestrator_pairings": [],
+      "history": [
+        {
+          "date": "2026-04-01",
+          "change_type": "deprecated",
+          "summary": "Claude 3.5 Sonnet (deprecated) catalog entry.",
+          "official_source_url": "https://docs.anthropic.com/en/docs/about-claude/models"
+        }
+      ]
     },
     {
       "id": "claude-3-5-haiku",
@@ -2199,12 +2641,14 @@
         "output_per_1m_usd": 4,
         "cached_input_per_1m_usd": 0.08,
         "thinking_billed_as_output": false,
-        "currency": "USD"
+        "currency": "USD",
+        "notes": "Official API pricing: $0.8/1M input, $4/1M output, $0.08/1M cached input."
       },
       "quota_profile": {
         "shared_bucket_cost_tier": "low",
         "relative_weight": 0.5,
-        "bucket_name": "anthropic-legacy"
+        "bucket_name": "anthropic-legacy",
+        "notes": "Provider quota bucket: anthropic-legacy (weight 0.5)."
       },
       "availability": {
         "products": [
@@ -2223,7 +2667,23 @@
       "official_source_urls": [
         "https://docs.anthropic.com/en/docs/about-claude/models"
       ],
-      "verified_at": "2026-12-01T00:00:00.000Z"
+      "verified_at": "2026-12-01T00:00:00.000Z",
+      "task_fit": {
+        "architecture": 2,
+        "multi_file_execution": 3,
+        "long_context": 4,
+        "batch_api": 5,
+        "quick_qa": 5
+      },
+      "orchestrator_pairings": [],
+      "history": [
+        {
+          "date": "2026-04-01",
+          "change_type": "deprecated",
+          "summary": "Claude 3.5 Haiku (deprecated) catalog entry.",
+          "official_source_url": "https://docs.anthropic.com/en/docs/about-claude/models"
+        }
+      ]
     },
     {
       "id": "claude-3-opus",
@@ -2250,7 +2710,7 @@
         ],
         "implicit_cache_min_tokens": 1024,
         "speed_tier": "deliberate",
-        "reasoning_tier": "flagship",
+        "reasoning_tier": "frontier",
         "modalities_in": [
           "text",
           "image"
@@ -2265,12 +2725,14 @@
         "output_per_1m_usd": 75,
         "cached_input_per_1m_usd": 1.5,
         "thinking_billed_as_output": false,
-        "currency": "USD"
+        "currency": "USD",
+        "notes": "Removed historical SKU: $15/1M input, $75/1M output, $1.5/1M cached input."
       },
       "quota_profile": {
         "shared_bucket_cost_tier": "high",
         "relative_weight": 5,
-        "bucket_name": "anthropic-legacy"
+        "bucket_name": "anthropic-legacy",
+        "notes": "Provider quota bucket: anthropic-legacy (weight 5)."
       },
       "availability": {
         "products": [
@@ -2289,7 +2751,23 @@
       "official_source_urls": [
         "https://docs.anthropic.com/en/docs/about-claude/models"
       ],
-      "verified_at": "2026-12-01T00:00:00.000Z"
+      "verified_at": "2026-12-01T00:00:00.000Z",
+      "task_fit": {
+        "architecture": 4,
+        "multi_file_execution": 4,
+        "long_context": 4,
+        "batch_api": 3,
+        "quick_qa": 3
+      },
+      "orchestrator_pairings": [],
+      "history": [
+        {
+          "date": "2025-11-01",
+          "change_type": "removed",
+          "summary": "Claude 3 Opus (removed) catalog entry.",
+          "official_source_url": "https://docs.anthropic.com/en/docs/about-claude/models"
+        }
+      ]
     }
   ],
   "orchestrator_recipes": [

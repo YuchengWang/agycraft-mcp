@@ -5,6 +5,12 @@ All notable changes to `agycraft-mcp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-02
+
+### Added
+
+- **Bilingual Adaptive Output (`lang: "en" | "zh" | "auto"`) & `src/i18n.ts`**: Added bilingual localization support across MCP tool responses and CLI diagnostics, automatically adapting to `en` or `zh` based on explicit `lang` parameter or workspace/environment locale (`auto`), with synchronized bilingual `snapshots/*.json` and **99/99** unit tests passing.
+
 ## [0.2.1] - 2026-12-02
 
 ### Added

@@ -169,6 +169,10 @@ Special thanks to **Dr. Jessica Rudd** — Google Developer Expert (GDE) in GenA
 
 ## Release History / Changelog
 
+### `v0.2.2` (2026-12-02)
+
+- **Bilingual Adaptive Output (`lang: "en" | "zh" | "auto"`) & `src/i18n.ts`**: Added bilingual localization across MCP tool responses and CLI diagnostics with `src/i18n.ts`, synchronized bilingual `snapshots/*.json`, and **99/99** unit tests passing.
+
 ### `v0.2.1` (2026-12-02)
 
 - **`doctor --cost` Channel-Isolated Cost Audit & Deprecation Alerts**: Added `agycraft-mcp doctor --cost [--window 5h|24h|7d|30d|all] [--json]` and `doctor --json` `cost_summary` / `deprecated_model_in_use` checks, strictly separating `Shadow Cost (Shared Quota Pressure)` (`google_oauth`), `Estimated GCP / API Spend` (`gcp_adc`), and `Unattributed Est.` (`unknown`) by Canonical Model × Auth Mode with zero `session_hash`, `project_hash`, or local path exposure.

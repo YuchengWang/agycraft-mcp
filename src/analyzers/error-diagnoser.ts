@@ -3,6 +3,11 @@ import {
   ChannelRegistry,
   loadBundledChannelRegistry,
 } from "../collectors/channel-registry.js";
+import {
+  getLocalizedBehavior,
+  localizeDiagnosisEntry,
+  type SupportedLocale,
+} from "../i18n.js";
 import type {
   AuthContext,
   AuthMode,
@@ -555,7 +560,9 @@ export function diagnoseError(options: {
   cliChannel?: string;
   channels?: ChannelsSnapshot | ChannelRegistry;
   nowMs?: number;
+  locale?: SupportedLocale;
 }): DiagnosisResult {
+  const locale = options.locale ?? "en";
   const text = options.errorText;
   const lowerText = text.toLowerCase();
   const signals = extractSignals(text);
@@ -675,6 +682,7 @@ export function diagnoseError(options: {
         chosen: rawChosen,
         resolvedChannel,
         registry,
+        locale,
       })
     : null;
 
@@ -735,9 +743,19 @@ export function diagnoseError(options: {
     );
 
     if (!isRollingBucketChannel && resolvedChannelDef) {
+      const displayName =
+        locale === "zh" && resolvedChannelDef.definition.display_name_zh
+          ? resolvedChannelDef.definition.display_name_zh
+          : resolvedChannelDef.definition.display_name;
+      const throttlingGuidance =
+        getLocalizedBehavior(
+          resolvedChannelDef.definition.recommended_behaviors,
+          "throttling_guidance",
+          locale,
+        ) ?? resolvedChannelDef.definition.recommended_behaviors.throttling_guidance;
       attribution = hasActiveIncident
-        ? `POSSIBLE UPSTREAM INCIDENT (${upstreamStatus}) on ${resolvedChannelDef.definition.display_name}: ${resolvedChannelDef.definition.recommended_behaviors.throttling_guidance}`
-        : `${resolvedChannelDef.definition.display_name} (${resolvedChannelDef.definition.billing_model}, ${recentRecords.length} recent channel turns / ${recentTokens.toLocaleString()} tokens): ${resolvedChannelDef.definition.recommended_behaviors.throttling_guidance}`;
+        ? `POSSIBLE UPSTREAM INCIDENT (${upstreamStatus}) on ${displayName}: ${throttlingGuidance}`
+        : `${displayName} (${resolvedChannelDef.definition.billing_model}, ${recentRecords.length} recent channel turns / ${recentTokens.toLocaleString()} tokens): ${throttlingGuidance}`;
     } else if (lowerText.includes("limit: 0") || (recentRecords.length > 0 && recentTokens < 50_000)) {
       attribution =
         "LIKELY FALSE EXHAUSTION / ENTITLEMENT DESYNC: Local 5h usage is very low (<50k tokens) or `limit: 0` was returned. Check billing/account sync or Reset Onboarding before waiting.";
@@ -755,24 +773,27 @@ export function diagnoseError(options: {
       : "LOCAL CONTEXT OR TRANSIENT CAPACITY SPIKE: Upstream status appears operational; check for oversized context (>200k tokens) and add `.geminiignore`.";
   }
 
-  return {
-    matched: true,
-    domain: chosen.domain,
-    diagnosis_id: chosen.id,
-    title: chosen.title,
-    confidence: "high",
-    attribution,
-    root_cause: chosen.root_cause,
-    steps: chosen.steps,
-    commands: chosen.commands,
-    verify_command: chosen.verify_command,
-    dont_dos: chosen.dont_dos,
-    deep_link: chosen.deep_link.startsWith("/")
-      ? `https://modelcraft.dev${chosen.deep_link}`
-      : chosen.deep_link,
-    official_source_url: chosen.official_source_url ?? null,
-    upstream_status: upstreamStatus,
-    extracted_signals: signals,
-    auth_channel_analysis: authChannelAnalysis,
-  };
+  return localizeDiagnosisEntry(
+    {
+      matched: true,
+      domain: chosen.domain,
+      diagnosis_id: chosen.id,
+      title: chosen.title,
+      confidence: "high",
+      attribution,
+      root_cause: chosen.root_cause,
+      steps: chosen.steps,
+      commands: chosen.commands,
+      verify_command: chosen.verify_command,
+      dont_dos: chosen.dont_dos,
+      deep_link: chosen.deep_link.startsWith("/")
+        ? `https://modelcraft.dev${chosen.deep_link}`
+        : chosen.deep_link,
+      official_source_url: chosen.official_source_url ?? null,
+      upstream_status: upstreamStatus,
+      extracted_signals: signals,
+      auth_channel_analysis: authChannelAnalysis,
+    },
+    locale,
+  );
 }

@@ -44,8 +44,8 @@ function printHelp(): void {
       "agycraft-mcp — Privacy-first local MCP server & CLI doctor for Antigravity (AGY) & Gemini CLI",
       "",
       "Usage:",
-      "  agycraft-mcp                   Start Stdio MCP Server (default)",
-      "  agycraft-mcp doctor [--cost] [--window 5h|24h|7d] [--json]",
+      "  agycraft-mcp [--lang en|zh|auto] Start Stdio MCP Server (default)",
+      "  agycraft-mcp doctor [--cost] [--window 5h|24h|7d] [--lang en|zh|auto] [--json]",
       "                                 Run offline preflight & hygiene check or readonly cost breakdown",
       "  agycraft-mcp preflight [--json] Check live ModelCraft status.json (exits 1 if degraded/429/503)",
       "  agycraft-mcp setup             Print non-destructive, opt-in AGY / Gemini CLI setup snippets",
@@ -58,23 +58,64 @@ function printHelp(): void {
   );
 }
 
+function extractLangArg(argv: string[]): { lang?: string; rest: string[] } {
+  const rest: string[] = [];
+  let lang: string | undefined;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === undefined) {
+      continue;
+    }
+    if (arg === "--lang") {
+      const next = argv[i + 1];
+      if (next !== "en" && next !== "zh" && next !== "auto") {
+        throw new Error(`Invalid --lang value "${next ?? ""}". Expected: en, zh, or auto.`);
+      }
+      lang = next;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--lang=")) {
+      const val = arg.slice("--lang=".length);
+      if (val !== "en" && val !== "zh" && val !== "auto") {
+        throw new Error(`Invalid --lang value "${val}". Expected: en, zh, or auto.`);
+      }
+      lang = val;
+      continue;
+    }
+    rest.push(arg);
+  }
+  return { lang, rest };
+}
+
 export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
-  const cmd = argv[0];
+  let langArg: string | undefined;
+  let restArgv: string[];
+  try {
+    const parsed = extractLangArg(argv);
+    langArg = parsed.lang;
+    restArgv = parsed.rest;
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exitCode = 1;
+    return;
+  }
+  const cmd = restArgv[0];
 
   if (!cmd) {
-    await startStdioServer();
+    await startStdioServer({ defaultLang: langArg });
     return;
   }
 
   switch (cmd) {
     case "doctor": {
-      const asJson = argv.includes("--json");
-      const withCost = argv.includes("--cost");
+      const asJson = restArgv.includes("--json");
+      const withCost = restArgv.includes("--cost");
       if (withCost) {
         let windowArg: CostSummaryWindow = "24h";
-        const winIdx = argv.indexOf("--window");
+        const winIdx = restArgv.indexOf("--window");
         if (winIdx !== -1) {
-          const val = argv[winIdx + 1];
+          const val = restArgv[winIdx + 1];
           if (val !== "5h" && val !== "24h" && val !== "7d") {
             console.error(`Invalid --window value "${val ?? ""}". Expected: 5h, 24h, or 7d.`);
             process.exitCode = 1;
@@ -92,11 +133,14 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
       }
 
       let authModeArg: string | undefined;
-      const authIdx = argv.indexOf("--auth-mode");
-      if (authIdx !== -1 && argv[authIdx + 1]) {
-        authModeArg = argv[authIdx + 1];
+      const authIdx = restArgv.indexOf("--auth-mode");
+      if (authIdx !== -1 && restArgv[authIdx + 1]) {
+        authModeArg = restArgv[authIdx + 1];
       }
-      const report = await runDoctor(authModeArg ? { authMode: authModeArg } : undefined);
+      const report = await runDoctor({
+        ...(authModeArg ? { authMode: authModeArg } : {}),
+        ...(langArg ? { lang: langArg } : {}),
+      });
       if (asJson) {
         console.log(JSON.stringify(report, null, 2));
       } else {
@@ -106,11 +150,11 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     }
 
     case "preflight": {
-      if (argv.includes("--help") || argv.includes("-h")) {
+      if (restArgv.includes("--help") || restArgv.includes("-h")) {
         printPreflightHelp();
         return;
       }
-      const asJson = argv.includes("--json");
+      const asJson = restArgv.includes("--json");
       const result = await runPreflight();
       if (asJson) {
         console.log(JSON.stringify(result, null, 2));

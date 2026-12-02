@@ -210,6 +210,7 @@ export interface QuotasSnapshot {
     implicit_cache_min_tokens: number;
     notes?: string;
   };
+  reset_rules_notes_zh?: string;
   plans: QuotaPlanEntry[];
   saving_tips: string[];
   official_source_urls: string[];
@@ -293,10 +294,15 @@ export interface ChannelQuotaResetPolicy {
 
 export interface ChannelRecommendedBehaviors {
   thinking_guidance: string;
+  thinking_guidance_zh?: string;
   kv_cache_guidance: string;
+  kv_cache_guidance_zh?: string;
   throttling_guidance: string;
+  throttling_guidance_zh?: string;
   background_spend_guidance?: string;
+  background_spend_guidance_zh?: string;
   model_routing_guidance?: string;
+  model_routing_guidance_zh?: string;
   isolation_commands: string[];
   verify_command: string;
 }
@@ -306,6 +312,7 @@ export interface AuthChannelDefinition {
   legacy_id?: string;
   aliases?: string[];
   display_name: string;
+  display_name_zh?: string;
   category: "subscription" | "cloud_payg" | "developer_api" | string;
   billing_model: string;
   priority: number;

@@ -14,6 +14,8 @@ import type {
 } from "../types.js";
 import { estimateTokenCosts } from "./token-window.js";
 
+import { getLocalizedBehavior, type SupportedLocale } from "../i18n.js";
+
 export interface SavingRecommendation {
   id: string;
   severity: "high" | "medium" | "low";
@@ -101,11 +103,13 @@ export function analyzeAntipatterns(
     authMode?: AuthMode | "auto" | "all";
     channels?: ChannelsSnapshot | ChannelRegistry;
     nowMs?: number;
+    locale?: SupportedLocale;
   },
 ): SavingRecommendationsReport {
   const window = options?.window ?? "24h";
   const scope = options?.scope ?? "global";
   const nowMs = options?.nowMs ?? Date.now();
+  const locale = options?.locale ?? "en";
   const registry =
     options?.channels instanceof ChannelRegistry
       ? options.channels
@@ -271,7 +275,7 @@ export function analyzeAntipatterns(
       title: "High Thinking/output token burn on flagship models",
       evidence: `${totalHeavyOutput.toLocaleString()} output/thinking tokens on heavy models (${multiplierNote}).`,
       action:
-        behaviors?.thinking_guidance ??
+        getLocalizedBehavior(behaviors, "thinking_guidance", locale) ??
         "Lower Thinking level (e.g. Medium/Low) for boilerplate coding & log parsing, reserving High Thinking strictly for multi-file debugging or architecture.",
       estimated_savings_pct: "25–45%",
     });
@@ -331,7 +335,7 @@ export function analyzeAntipatterns(
       title: `Low KV cache hit efficiency${discountNote}`,
       evidence: `KV cache hit rate is ${Math.round(cacheHitRatePct * 10) / 10}% (${totalCacheRead.toLocaleString()} cached / ${totalInputWithCache.toLocaleString()} total input tokens).`,
       action:
-        behaviors?.kv_cache_guidance ??
+        getLocalizedBehavior(behaviors, "kv_cache_guidance", locale) ??
         "Keep system instructions, tool schemas, and file prefixes stable across turns to maximize implicit KV cache hits instead of re-paying full uncached input rates.",
       estimated_savings_pct: "20–50% on input cost",
     });
@@ -407,7 +411,7 @@ export function analyzeAntipatterns(
           title: "Peak window concentration causing 429 rate limits",
           evidence: `${top3SharePct}% of token volume was concentrated into 3 peak hours, triggering ${total429} 429/RESOURCE_EXHAUSTED error(s).`,
           action:
-            behaviors?.throttling_guidance ??
+            getLocalizedBehavior(behaviors, "throttling_guidance", locale) ??
             "Stagger heavy batch runs across 5h rolling windows and align daily quota resets with PT midnight (America/Los_Angeles 00:00) to avoid burst exhaustion.",
           estimated_savings_pct: "15–30% fewer 429 retries",
         });
@@ -418,7 +422,9 @@ export function analyzeAntipatterns(
           category: "burst_rpm_tpm_throttling",
           title: `Burst RPM/TPM concentration causing 429 throttling (${activeChannelForPolicy.definition.display_name})`,
           evidence: `${top3SharePct}% of token volume was concentrated into 3 peak hours, triggering ${total429} 429/RESOURCE_EXHAUSTED error(s) under ${policy.window_type}.`,
-          action: behaviors?.throttling_guidance ?? "Spread concurrent requests across regions or upgrade RPM/TPM quota.",
+          action:
+            getLocalizedBehavior(behaviors, "throttling_guidance", locale) ??
+            "Spread concurrent requests across regions or upgrade RPM/TPM quota.",
           estimated_savings_pct: "15–30% fewer 429 retries",
         });
       }
@@ -437,7 +443,11 @@ export function analyzeAntipatterns(
         title: `Background monitor / checkpoint calls billed on ${activeChannelForPolicy.definition.display_name}`,
         evidence: `Detected ${bgRecords.length} estimated background CLI monitor call(s) (${bgTokens.toLocaleString()} tokens) on a pay-as-you-go/metered channel.`,
         action:
-          activeChannelForPolicy.definition.recommended_behaviors.background_spend_guidance ??
+          getLocalizedBehavior(
+            activeChannelForPolicy.definition.recommended_behaviors,
+            "background_spend_guidance",
+            locale,
+          ) ??
           "Background lightweight calls incur real metered usage on this channel; avoid idle polling loops.",
         estimated_savings_pct: "10–25% background spend",
       });

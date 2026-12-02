@@ -25,6 +25,11 @@ import { diagnoseError } from "./analyzers/error-diagnoser.js";
 import { computeResetCountdown } from "./analyzers/countdown.js";
 import { SnapshotClient } from "./remote/snapshot-client.js";
 import { isReadonlyEnv, queryRollups } from "./storage/rollups.js";
+import {
+  localizeModelEntry,
+  localizeSnapshotText,
+  resolveLocale,
+} from "./i18n.js";
 import type { AuthContext, AuthMode } from "./types.js";
 
 export interface ServerDependencies {
@@ -38,6 +43,7 @@ export interface ServerDependencies {
   rollupsDir?: string;
   readonly?: boolean;
   authContext?: AuthContext;
+  defaultLang?: string;
 }
 
 async function resolveSaltForServer(deps: ServerDependencies): Promise<string> {
@@ -205,7 +211,7 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
 
   const server = new McpServer({
     name: "agycraft-mcp",
-    version: "0.2.1",
+    version: "0.2.2",
   });
 
   // 1. analyze_token_usage
@@ -240,8 +246,14 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
         .string()
         .default("all")
         .describe("Optional auth channel filter ('all', 'google_oauth', 'gcp_vertex_adc', 'gcp_adc', 'gemini_api_key', 'vertex_express_key', 'unknown', or any registered channel_id)."),
+      lang: z
+        .enum(["en", "zh", "auto"])
+        .default("auto")
+        .describe("Output language ('en', 'zh', or 'auto' from AGYCRAFT_LANG / system locale)."),
     },
-    async ({ window, granularity, timezone, max_buckets, product, scope, workspace_dir, auth_mode }) => {
+    async ({ window, granularity, timezone, max_buckets, product, scope, workspace_dir, auth_mode, lang }) => {
+      const locale = resolveLocale(lang, process.env);
+      const effectiveLocale = lang === "auto" && deps.defaultLang ? resolveLocale(deps.defaultLang, process.env) : locale;
       const [modelsSnap, channelsSnap, projectHash] = await Promise.all([
         client.get("models"),
         client.get("channels"),
@@ -322,7 +334,11 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
                   time_series: rollupRes.time_series,
                   time_series_meta: rollupRes.time_series_meta,
                   models_snapshot_source: modelsSnap.source,
-                  privacy_note: "100% local numeric aggregation; zero user data uploaded.",
+                  locale: effectiveLocale,
+                  privacy_note:
+                    effectiveLocale === "zh"
+                      ? "100% 本地数值聚合；零用户数据上传。"
+                      : "100% local numeric aggregation; zero user data uploaded.",
                 },
                 null,
                 2,
@@ -388,7 +404,11 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
                   ? { transcript_activity_fallback: transcriptFallback }
                   : {}),
                 models_snapshot_source: modelsSnap.source,
-                privacy_note: "100% local numeric aggregation; zero user data uploaded.",
+                locale: effectiveLocale,
+                privacy_note:
+                  effectiveLocale === "zh"
+                    ? "100% 本地数值聚合；零用户数据上传。"
+                    : "100% local numeric aggregation; zero user data uploaded.",
               },
               null,
               2,
@@ -428,8 +448,16 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
         .string()
         .default("auto")
         .describe("Optional auth channel filter ('auto', 'all', 'google_oauth', 'gcp_vertex_adc', 'gcp_adc', 'gemini_api_key', 'vertex_express_key', or any registered channel_id)."),
+      lang: z
+        .enum(["en", "zh", "auto"])
+        .default("auto")
+        .describe("Output language ('en', 'zh', or 'auto' from AGYCRAFT_LANG / system locale)."),
     },
-    async ({ window, scope, transcript_path, loopThreshold, workspace_dir, timezone, auth_mode }) => {
+    async ({ window, scope, transcript_path, loopThreshold, workspace_dir, timezone, auth_mode, lang }) => {
+      const effectiveLocale =
+        lang === "auto" && deps.defaultLang
+          ? resolveLocale(deps.defaultLang, process.env)
+          : resolveLocale(lang, process.env);
       const [modelsSnap, channelsSnap, projectHash, transcriptMeta, hasGeminiIgnore] =
         await Promise.all([
           client.get("models"),
@@ -494,6 +522,7 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
         },
         authMode: auth_mode,
         channels: registry,
+        locale: effectiveLocale,
       });
 
       return {
@@ -503,6 +532,7 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
             text: JSON.stringify(
               {
                 ...report,
+                locale: effectiveLocale,
                 transcript_structure: transcriptMeta,
                 more_tips_url: "https://modelcraft.dev/quotas",
               },
@@ -527,8 +557,16 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
         .string()
         .default("auto")
         .describe("Optional auth channel hint ('auto', 'google_oauth', 'gcp_vertex_adc', 'gcp_adc', 'gemini_api_key', 'vertex_express_key', or any registered channel_id)."),
+      lang: z
+        .enum(["en", "zh", "auto"])
+        .default("auto")
+        .describe("Output language ('en', 'zh', or 'auto' from AGYCRAFT_LANG / system locale)."),
     },
-    async ({ error_text, product, auth_mode }) => {
+    async ({ error_text, product, auth_mode, lang }) => {
+      const effectiveLocale =
+        lang === "auto" && deps.defaultLang
+          ? resolveLocale(deps.defaultLang, process.env)
+          : resolveLocale(lang, process.env);
       const [records, statusSnap, diagnosisSnap, channelsSnap] = await Promise.all([
         loadCombinedLocalRecords(deps),
         client.get("status"),
@@ -563,6 +601,7 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
         authContext,
         cliChannel,
         channels: registry,
+        locale: effectiveLocale,
       });
 
       return {
@@ -572,6 +611,7 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
             text: JSON.stringify(
               {
                 ...result,
+                locale: effectiveLocale,
                 data_sources: {
                   status: statusSnap.source,
                   diagnosis: diagnosisSnap.source,
@@ -595,8 +635,16 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
       model_id: z.string().optional().describe("Specific model id, api_model_id, or codename (e.g. 'neon', 'hydrogen', 'argon', 'gemini-3.8-flash')."),
       provider: z.enum(["google", "antigravity", "anthropic", "all"]).default("all"),
       include_history: z.boolean().default(false),
+      lang: z
+        .enum(["en", "zh", "auto"])
+        .default("auto")
+        .describe("Output language ('en', 'zh', or 'auto' from AGYCRAFT_LANG / system locale)."),
     },
-    async ({ task, model_id, provider, include_history }) => {
+    async ({ task, model_id, provider, include_history, lang }) => {
+      const effectiveLocale =
+        lang === "auto" && deps.defaultLang
+          ? resolveLocale(deps.defaultLang, process.env)
+          : resolveLocale(lang, process.env);
       const [modelsSnap, chronicleSnap] = await Promise.all([
         client.get("models"),
         include_history ? client.get("chronicle") : Promise.resolve(null),
@@ -682,10 +730,14 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
             type: "text",
             text: JSON.stringify(
               {
-                models: matched,
-                orchestrator_recipes: modelsSnap.data.orchestrator_recipes,
+                models: matched.map((m) => localizeModelEntry(m, effectiveLocale)),
+                orchestrator_recipes: localizeSnapshotText(
+                  modelsSnap.data.orchestrator_recipes,
+                  effectiveLocale,
+                ),
                 deprecation_warnings: deprecationWarnings,
-                chronicle_history: history,
+                chronicle_history: history?.map((h) => localizeSnapshotText(h, effectiveLocale)),
+                locale: effectiveLocale,
                 guide_url: "https://modelcraft.dev/models",
                 official_source_urls: [
                   ...new Set(matched.flatMap((m) => m.official_source_urls ?? [])),
@@ -720,8 +772,16 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
         .string()
         .default("all")
         .describe("Optional auth channel filter ('all', 'google_oauth', 'gcp_vertex_adc', 'gcp_adc', 'gemini_api_key', 'vertex_express_key', 'unknown', or any registered channel_id)."),
+      lang: z
+        .enum(["en", "zh", "auto"])
+        .default("auto")
+        .describe("Output language ('en', 'zh', or 'auto' from AGYCRAFT_LANG / system locale)."),
     },
-    async ({ plan, product, timezone, scope, workspace_dir, auth_mode }) => {
+    async ({ plan, product, timezone, scope, workspace_dir, auth_mode, lang }) => {
+      const effectiveLocale =
+        lang === "auto" && deps.defaultLang
+          ? resolveLocale(deps.defaultLang, process.env)
+          : resolveLocale(lang, process.env);
       const nowMs = Date.now();
       const since7d = nowMs - 7 * 86400 * 1000;
       const [statusSnap, quotasSnap, updatesSnap, channelsSnap, projectHash] =
@@ -856,16 +916,30 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
                     ? new Set(effectiveRecords.map((r) => r.session_hash)).size
                     : (transcriptFallback?.window_5h.session_count ?? 0),
                 overall_status: statusSnap.data.overall_status,
-                surfaces: statusSnap.data.surfaces,
-                active_incidents: statusSnap.data.active_incidents,
+                surfaces: localizeSnapshotText(statusSnap.data.surfaces, effectiveLocale),
+                active_incidents: localizeSnapshotText(
+                  statusSnap.data.active_incidents,
+                  effectiveLocale,
+                ),
                 latest_versions: statusSnap.data.latest_versions,
                 countdown,
                 ...(transcriptFallback
                   ? { transcript_activity_fallback: transcriptFallback }
                   : {}),
-                quota_rules: quotasSnap.data.reset_rules,
-                plans: filteredPlans,
-                recent_updates: filteredUpdates.slice(0, 8),
+                quota_rules: localizeSnapshotText(
+                  {
+                    reset_rules: quotasSnap.data.reset_rules,
+                    ...(typeof quotasSnap.data.reset_rules_notes_zh === "string"
+                      ? { reset_rules_notes_zh: quotasSnap.data.reset_rules_notes_zh }
+                      : {}),
+                  },
+                  effectiveLocale,
+                ).reset_rules,
+                plans: filteredPlans.map((p) => localizeSnapshotText(p, effectiveLocale)),
+                recent_updates: filteredUpdates
+                  .slice(0, 8)
+                  .map((u) => localizeSnapshotText(u, effectiveLocale)),
+                locale: effectiveLocale,
                 dashboard_url: "https://modelcraft.dev",
                 official_source_urls: quotasSnap.data.official_source_urls ?? [],
                 snapshot_sources: {

@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0.0",
-  "generated_at": "2026-11-26T03:55:52.857Z",
+  "generated_at": "2026-12-02T05:47:43.080Z",
   "domains": [
     {
       "id": "quota",
@@ -109,6 +109,110 @@
       "resolved_in_version": null,
       "deep_link": "/fix/google/429-desync",
       "official_source_url": "https://aistudio.google.com/docs/rate-limits",
+      "applicable_auth_modes": [
+        "google_oauth",
+        "gcp_vertex_adc",
+        "gemini_api_key",
+        "vertex_express_key"
+      ],
+      "channel_variants": {
+        "google_oauth": {
+          "root_cause": "Accidental GEMINI_API_KEY / GOOGLE_CLOUD_PROJECT env override hijacking OAuth, or 5h/7d shared-bucket / AI Credits exhaustion on daily-cloudcode-pa.googleapis.com.",
+          "root_cause_zh": "Shell 中残留的 GEMINI_API_KEY / GOOGLE_CLOUD_PROJECT 劫持了 OAuth 通道，或 daily-cloudcode-pa.googleapis.com 的 5h/7d 共享配额桶/AI Credits 触顶。",
+          "fix_commands": [
+            {
+              "label": "Unset hijacking API key & Vertex env vars",
+              "os": "unix",
+              "command": "unset GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_CLOUD_PROJECT GOOGLE_APPLICATION_CREDENTIALS GOOGLE_GENAI_USE_VERTEXAI GOOGLE_CLOUD_API_KEY"
+            },
+            {
+              "label": "Verify OAuth channel isolation",
+              "os": "all",
+              "command": "npx agycraft-mcp doctor --auth-mode google_oauth"
+            }
+          ],
+          "dont_dos": [
+            "Do NOT troubleshoot google_oauth 429s by switching GCP regions (GOOGLE_CLOUD_LOCATION) or checking Cloud Billing.",
+            "Do NOT spam rapid retries in a loop — repeated 429 bursts trigger abuse cooldowns."
+          ],
+          "dont_dos_zh": [
+            "不要按 GCP Region 切换或 Cloud Billing 排查个人 OAuth 订阅配额。",
+            "严禁死循环狂点重试，高频 429 会触发风控冷却。"
+          ]
+        },
+        "gcp_vertex_adc": {
+          "root_cause": "Project/region RPM, TPM, or Dynamic Shared Quota (DSQ) saturation on aiplatform.googleapis.com, or unbilled GCP project (limit: 0).",
+          "root_cause_zh": "aiplatform.googleapis.com 上当前 GCP Project 与 Region 的 RPM/TPM 或动态共享配额（DSQ）拥堵，或项目未绑定有效 Cloud Billing（limit: 0）。",
+          "fix_commands": [
+            {
+              "label": "Switch to global Vertex endpoint & isolate API keys",
+              "os": "unix",
+              "command": "unset GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_CLOUD_API_KEY && export GOOGLE_GENAI_USE_VERTEXAI=true GOOGLE_CLOUD_LOCATION=global"
+            },
+            {
+              "label": "Verify active GCP billing & project",
+              "os": "all",
+              "command": "gcloud config get-value project && gcloud auth application-default print-access-token >/dev/null && echo OK"
+            }
+          ],
+          "dont_dos": [
+            "Do NOT run Reset Onboarding or wait for PT midnight 5h/7d buckets — Vertex AI uses real-time Cloud Billing and regional RPM/TPM.",
+            "Do NOT check quota on aistudio.google.com for Vertex AI endpoints."
+          ],
+          "dont_dos_zh": [
+            "不要执行 Reset Onboarding 或等待 PT 午夜 5h/7d 桶重置，Vertex AI 走实时 Cloud Billing 与区域 RPM/TPM。",
+            "不要去 aistudio.google.com 查看 Vertex AI 端点的配额。"
+          ]
+        },
+        "gemini_api_key": {
+          "root_cause": "AI Studio / generativelanguage.googleapis.com Free Tier RPD/RPM ceiling, Tier 1 10-min $10 spend cap, or unbilled project limit: 0.",
+          "root_cause_zh": "generativelanguage.googleapis.com 命中 AI Studio Free Tier RPD/RPM 上限、Tier 1 每 10 分钟 $10 消费上限，或未绑定计费导致 limit: 0。",
+          "fix_commands": [
+            {
+              "label": "Isolate AI Studio API key from Vertex env vars",
+              "os": "unix",
+              "command": "unset GOOGLE_GENAI_USE_VERTEXAI GOOGLE_APPLICATION_CREDENTIALS GOOGLE_CLOUD_PROJECT GOOGLE_CLOUD_API_KEY"
+            },
+            {
+              "label": "Verify AI Studio channel health",
+              "os": "all",
+              "command": "npx agycraft-mcp doctor --auth-mode gemini_api_key"
+            }
+          ],
+          "dont_dos": [
+            "Do NOT attempt to fix AI Studio 429s with gcloud auth application-default login or GOOGLE_CLOUD_LOCATION.",
+            "Do NOT expose GEMINI_API_KEY globally in interactive AGY/CLI shells where OAuth is intended."
+          ],
+          "dont_dos_zh": [
+            "不要用 gcloud auth application-default login 或切换 GOOGLE_CLOUD_LOCATION 排查 AI Studio 429。",
+            "不要在预期使用 OAuth 的 AGY/CLI Shell 中全局导出 GEMINI_API_KEY。"
+          ]
+        },
+        "vertex_express_key": {
+          "root_cause": "Vertex AI Express Mode 90-day trial quota exhausted or trial period expired on aiplatform.googleapis.com (?key=GOOGLE_CLOUD_API_KEY).",
+          "root_cause_zh": "Vertex AI Express Mode（GOOGLE_CLOUD_API_KEY）触发 90 天免绑卡试用额度上限或试用期已届满。",
+          "fix_commands": [
+            {
+              "label": "Isolate Express Mode key from AI Studio key",
+              "os": "unix",
+              "command": "unset GEMINI_API_KEY"
+            },
+            {
+              "label": "Verify Vertex Express channel",
+              "os": "all",
+              "command": "npx agycraft-mcp doctor --auth-mode vertex_express_key"
+            }
+          ],
+          "dont_dos": [
+            "Do NOT confuse GOOGLE_CLOUD_API_KEY (aiplatform.googleapis.com) with GEMINI_API_KEY (generativelanguage.googleapis.com).",
+            "Do NOT check aistudio.google.com for Express Mode trial limits — upgrade via GCP Console Cloud Billing."
+          ],
+          "dont_dos_zh": [
+            "不要混淆 GOOGLE_CLOUD_API_KEY（Vertex Express）与 GEMINI_API_KEY（AI Studio）。",
+            "不要去 aistudio.google.com 查 Express 试用额度，需在 GCP Console 绑定结算账号转正。"
+          ]
+        }
+      },
       "history": [
         {
           "date": "2026-11-26",
@@ -149,13 +253,13 @@
       "root_cause": "True shared-bucket exhaustion across the 5-hour rolling window or 7-day weekly ceiling. Note that implicit full-request KV caching requires >= 4,096 base tokens AND >= 2,050 new tokens added per multi-turn loop.",
       "root_cause_zh": "5 小时滚动窗口或 7 天周共享桶真实耗尽。常见诱因包括用 Neon/Carbon 做机械改写、长会话未及时 /compact，或破坏了 4,096 Token 隐式缓存前缀（多轮需新增 >= 2,050 Token 才能完整缓存上一轮）。",
       "steps": [
-        "Audit local 5h/7d burn and cache-hit warnings with `agycraft-mcp` (`analyze_token_usage` + `get_saving_recommendations`).",
+        "Audit local 5h/7d burn and long-session snowball warnings with `agycraft-mcp` (`analyze_token_usage` + `get_saving_recommendations`).",
         "Run `/compact` immediately or switch mid-turn (AGY v2.35.2+) from Neon to Hydrogen.",
         "Check `/usage` and `/credits` in Antigravity CLI to see whether AI Credit overages are set to `Never` or `Always`.",
         "Add `.geminiignore` to exclude `node_modules`, build outputs, and lockfiles from context ingestion."
       ],
       "steps_zh": [
-        "通过 `agycraft-mcp`（`analyze_token_usage` + `get_saving_recommendations`）排查本机 5h/7d 消耗与缓存失效原因。",
+        "通过 `agycraft-mcp`（`analyze_token_usage` + `get_saving_recommendations`）排查本机 5h/7d 消耗与长会话雪球风险。",
         "立即执行 `/compact` 压缩上下文，或利用 AGY v2.35.2+ 在轮次中将 Neon 切换为 Hydrogen。",
         "在 AGY CLI 中运行 `/usage` 与 `/credits` 查看配额与 AI Credits 超额策略（Never / Always）。",
         "维护 `.geminiignore` 排除 `node_modules`、构建产物与锁文件。"
@@ -271,6 +375,108 @@
       "resolved_in_version": null,
       "deep_link": "/fix/google/403-auth-mismatch",
       "official_source_url": "https://aistudio.google.com/docs/troubleshooting",
+      "applicable_auth_modes": [
+        "google_oauth",
+        "gcp_vertex_adc",
+        "gemini_api_key",
+        "vertex_express_key"
+      ],
+      "channel_variants": {
+        "google_oauth": {
+          "root_cause": "Stale OAuth grant in ~/.gemini/oauth_creds.json, account switch mismatch, or accidental Vertex/API Key env vars overriding consumer OAuth.",
+          "root_cause_zh": "~/.gemini/oauth_creds.json 本地 OAuth 授权过期、账号切换错位，或被 Vertex/API Key 环境变量串通道覆盖。",
+          "fix_commands": [
+            {
+              "label": "Clear stale OAuth cache & isolate env",
+              "os": "unix",
+              "command": "unset GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_CLOUD_PROJECT GOOGLE_APPLICATION_CREDENTIALS GOOGLE_GENAI_USE_VERTEXAI && rm -f ~/.gemini/oauth_creds.json"
+            },
+            {
+              "label": "Re-login via AGY / Gemini CLI OAuth",
+              "os": "all",
+              "command": "npx agycraft-mcp doctor --auth-mode google_oauth"
+            }
+          ],
+          "dont_dos": [
+            "Do NOT inspect, copy, or share ~/.gemini/oauth_creds.json contents.",
+            "Do NOT run gcloud auth application-default login to fix personal Google OAuth login."
+          ],
+          "dont_dos_zh": [
+            "严禁读取、复制或分享 ~/.gemini/oauth_creds.json 内容。",
+            "不要用 gcloud auth application-default login 修复个人 OAuth 登录。"
+          ]
+        },
+        "gcp_vertex_adc": {
+          "root_cause": "Missing roles/aiplatform.user IAM role, aiplatform.googleapis.com SERVICE_DISABLED, VPC Service Controls block, or expired ADC token (invalid_grant).",
+          "root_cause_zh": "缺少 roles/aiplatform.user IAM 权限、项目未启用 aiplatform.googleapis.com（SERVICE_DISABLED）、受 VPC Service Controls 拦截，或 ADC 凭证过期（invalid_grant）。",
+          "fix_commands": [
+            {
+              "label": "Enable Vertex AI API & refresh ADC",
+              "os": "all",
+              "command": "gcloud services enable aiplatform.googleapis.com && gcloud auth application-default login"
+            },
+            {
+              "label": "Verify project & ADC access token",
+              "os": "unix",
+              "command": "unset GEMINI_API_KEY GOOGLE_API_KEY && export GOOGLE_GENAI_USE_VERTEXAI=true && gcloud config get-value project"
+            }
+          ],
+          "dont_dos": [
+            "Do NOT delete ~/.gemini/oauth_creds.json expecting it to fix Vertex ADC/SA authentication.",
+            "Do NOT mix GEMINI_API_KEY with GOOGLE_GENAI_USE_VERTEXAI=true."
+          ],
+          "dont_dos_zh": [
+            "不要删除 ~/.gemini/oauth_creds.json 来修复 Vertex ADC/SA 鉴权。",
+            "严禁将 GEMINI_API_KEY 与 GOOGLE_GENAI_USE_VERTEXAI=true 混用。"
+          ]
+        },
+        "gemini_api_key": {
+          "root_cause": "Invalid, revoked, or HTTP-referrer/IP-restricted GEMINI_API_KEY on generativelanguage.googleapis.com (API_KEY_INVALID).",
+          "root_cause_zh": "generativelanguage.googleapis.com 拒绝了无效、已吊销或受 Referrer/IP 限制的 GEMINI_API_KEY（API_KEY_INVALID）。",
+          "fix_commands": [
+            {
+              "label": "Clear conflicting Vertex env vars",
+              "os": "unix",
+              "command": "unset GOOGLE_GENAI_USE_VERTEXAI GOOGLE_APPLICATION_CREDENTIALS GOOGLE_CLOUD_PROJECT GOOGLE_CLOUD_API_KEY"
+            },
+            {
+              "label": "Verify AI Studio key mode",
+              "os": "all",
+              "command": "npx agycraft-mcp doctor --auth-mode gemini_api_key"
+            }
+          ],
+          "dont_dos": [
+            "Do NOT print or echo $GEMINI_API_KEY in terminal logs or bug reports.",
+            "Do NOT configure IAM roles/aiplatform.user for an AI Studio API key."
+          ],
+          "dont_dos_zh": [
+            "严禁在终端日志或 Issue 中打印 $GEMINI_API_KEY 明文。",
+            "AI Studio Key 无需也不能通过 IAM roles/aiplatform.user 修复。"
+          ]
+        },
+        "vertex_express_key": {
+          "root_cause": "Invalid GOOGLE_CLOUD_API_KEY, missing Express Mode project enablement, or attempting restricted enterprise endpoints with an Express trial key.",
+          "root_cause_zh": "GOOGLE_CLOUD_API_KEY 无效、未开通 Vertex Express Mode 项目，或尝试用 Express 试用 Key 调用受限企业端点。",
+          "fix_commands": [
+            {
+              "label": "Ensure Express Mode key isolation",
+              "os": "unix",
+              "command": "unset GEMINI_API_KEY GOOGLE_APPLICATION_CREDENTIALS"
+            },
+            {
+              "label": "Verify Express Mode channel",
+              "os": "all",
+              "command": "npx agycraft-mcp doctor --auth-mode vertex_express_key"
+            }
+          ],
+          "dont_dos": [
+            "Do NOT pass an AI Studio GEMINI_API_KEY to aiplatform.googleapis.com Express endpoints."
+          ],
+          "dont_dos_zh": [
+            "不要将 AI Studio 的 GEMINI_API_KEY 传给 aiplatform.googleapis.com Express 端点。"
+          ]
+        }
+      },
       "history": [
         {
           "date": "2026-11-26",
@@ -350,6 +556,87 @@
       "resolved_in_version": null,
       "deep_link": "/fix/google/503-504-stall",
       "official_source_url": "https://status.cloud.google.com/",
+      "applicable_auth_modes": [
+        "google_oauth",
+        "gcp_vertex_adc",
+        "gemini_api_key",
+        "vertex_express_key"
+      ],
+      "channel_variants": {
+        "google_oauth": {
+          "root_cause": "Upstream daily-cloudcode-pa.googleapis.com capacity wave, antigravity-unleash.goog feature-flag handshake stall, or oversized uncompacted prompt with high/xhigh thinking.",
+          "root_cause_zh": "daily-cloudcode-pa.googleapis.com 上游容量波动、antigravity-unleash.goog 特性开关握手超时，或超大未压缩上下文叠加 high/xhigh 深度思考导致 504。",
+          "fix_commands": [
+            {
+              "label": "Check AGY & Cloud Status",
+              "os": "unix",
+              "command": "curl -sS https://status.cloud.google.com/incidents.json | node -e 'const d=JSON.parse(require(\"fs\").readFileSync(0,\"utf8\")); console.log(\"Active:\", d.filter(i=>!i.end).length)'"
+            }
+          ],
+          "dont_dos": [
+            "Do NOT re-send a 500k-token uncached prompt repeatedly when 504 occurs — run /compact and step down to Hydrogen."
+          ],
+          "dont_dos_zh": [
+            "遇到 504 超时不要原样重发 500k+ 超大上下文，应执行 /compact 并切换至 Hydrogen。"
+          ]
+        },
+        "gcp_vertex_adc": {
+          "root_cause": "Regional Vertex AI endpoint capacity congestion (e.g. us-central1) or 504 deadline exceeded on large uncached payloads.",
+          "root_cause_zh": "Vertex AI 单一区域端点（如 us-central1）容量拥堵，或超大请求在区域端点触发 504 DEADLINE_EXCEEDED。",
+          "fix_commands": [
+            {
+              "label": "Route Vertex AI traffic to global endpoint",
+              "os": "unix",
+              "command": "export GOOGLE_CLOUD_LOCATION=global"
+            },
+            {
+              "label": "Verify Vertex AI regional reachability",
+              "os": "unix",
+              "command": "curl -I -sS --max-time 8 https://aiplatform.googleapis.com/ | head -n 5"
+            }
+          ],
+          "dont_dos": [
+            "Do NOT pin a congested single region when GOOGLE_CLOUD_LOCATION=global is supported for the model."
+          ],
+          "dont_dos_zh": [
+            "在模型支持 global 端点时，不要死锁拥堵的单一区域。"
+          ]
+        },
+        "gemini_api_key": {
+          "root_cause": "generativelanguage.googleapis.com transient 503 overload or 504 server deadline on oversized single-turn payloads.",
+          "root_cause_zh": "generativelanguage.googleapis.com 瞬时 503 过载，或单轮超大请求触发 504 超时。",
+          "fix_commands": [
+            {
+              "label": "Verify generativelanguage.googleapis.com TLS reachability",
+              "os": "unix",
+              "command": "curl -I -sS --max-time 8 https://generativelanguage.googleapis.com/ | head -n 5"
+            }
+          ],
+          "dont_dos": [
+            "Do NOT disable exponential backoff in custom API scripts during 503 waves."
+          ],
+          "dont_dos_zh": [
+            "503 波动期间严禁关闭自定义脚本的指数退避重试。"
+          ]
+        },
+        "vertex_express_key": {
+          "root_cause": "Vertex AI Express Mode shared prototype pool 503 overload or 504 deadline on aiplatform.googleapis.com.",
+          "root_cause_zh": "Vertex AI Express Mode 共享原型池在 aiplatform.googleapis.com 出现 503 过载或 504 超时。",
+          "fix_commands": [
+            {
+              "label": "Verify aiplatform.googleapis.com reachability",
+              "os": "unix",
+              "command": "curl -I -sS --max-time 8 https://aiplatform.googleapis.com/ | head -n 5"
+            }
+          ],
+          "dont_dos": [
+            "Do NOT spam unbacked retries on Express Mode during 503 waves."
+          ],
+          "dont_dos_zh": [
+            "503 波动期间不要在 Express Mode 上无退避并发重试。"
+          ]
+        }
+      },
       "history": [
         {
           "date": "2026-11-26",
