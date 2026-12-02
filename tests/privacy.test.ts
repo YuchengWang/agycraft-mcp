@@ -437,4 +437,23 @@ describe("Privacy & Compliance Red Lines", () => {
     expect(await getOrCreateLocalSalt(saltPathA)).toBe("11112222333344445555666677778888");
     expect(await getOrCreateLocalSalt(saltPathB)).toBe("9999eeee8888ffff7777000066661111");
   });
+
+  it("never leaks file paths or tool arguments when computing redundant_read_file_count and polling_dup_count", async () => {
+    const transcriptPath = join(tempDir, "redundant_privacy.jsonl");
+    const lines = [
+      JSON.stringify({ role: "tool", tool_name: "read_file", arguments: { Path: "/Users/alice/secret-repo/credentials.ts" } }),
+      JSON.stringify({ role: "tool", tool_name: "read_file", arguments: { Path: "/Users/alice/secret-repo/credentials.ts" } }),
+      JSON.stringify({ role: "tool", tool_name: "manage_task", arguments: { TaskId: "secret-task-token-999", Action: "status" } }),
+      JSON.stringify({ role: "tool", tool_name: "manage_task", arguments: { TaskId: "secret-task-token-999", Action: "status" } }),
+    ];
+    await writeFile(transcriptPath, lines.join("\n"), "utf8");
+
+    const meta = await analyzeTranscriptStructure(transcriptPath);
+    const serialized = JSON.stringify(meta);
+    expect(meta.redundant_read_file_count).toBe(1);
+    expect(meta.polling_dup_count).toBe(2);
+    expect(serialized).not.toContain("secret-repo");
+    expect(serialized).not.toContain("credentials.ts");
+    expect(serialized).not.toContain("secret-task-token-999");
+  });
 });

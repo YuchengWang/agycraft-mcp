@@ -13,6 +13,7 @@ import type {
   ModelEntry,
 } from "../types.js";
 import { estimateTokenCosts } from "./token-window.js";
+import { evaluateSessionLifecycle } from "./session-lifecycle.js";
 
 import { getLocalizedBehavior, type SupportedLocale } from "../i18n.js";
 
@@ -24,6 +25,7 @@ export interface SavingRecommendation {
     | "heavy_model_mismatch"
     | "thinking_downgrade"
     | "infinite_loop_warning"
+    | "redundant_tool_calls"
     | "missing_geminiignore"
     | "low_kv_cache_efficiency"
     | "peak_window_misalignment"
@@ -165,16 +167,37 @@ export function analyzeAntipatterns(
   const cacheHitRatePct =
     totalInputWithCache > 0 ? (totalCacheRead / totalInputWithCache) * 100 : 0;
 
-  // 1. Long-session snowball detection
+  // 1. Long-session snowball detection (joint token watermark + KV cache + lifecycle state machine)
   const longSessions = new Map<
     string,
-    { maxTurn: number; maxCtxPct: number | null; totalInput: number; turns: number }
+    {
+      sessionHash: string;
+      maxTurn: number;
+      maxCtxPct: number | null;
+      totalInput: number;
+      totalCacheRead: number;
+      peakReqInput: number;
+      latestReqInput: number;
+      latestTsMs: number;
+      maxIdleGapSec: number;
+      recent429Count: number;
+      recentWindows: Array<{ input: number; cacheRead: number }>;
+      turns: number;
+    }
   >();
   for (const r of filtered) {
     const cur = longSessions.get(r.session_hash) ?? {
+      sessionHash: r.session_hash,
       maxTurn: 0,
       maxCtxPct: null,
       totalInput: 0,
+      totalCacheRead: 0,
+      peakReqInput: 0,
+      latestReqInput: 0,
+      latestTsMs: 0,
+      maxIdleGapSec: 0,
+      recent429Count: 0,
+      recentWindows: [],
       turns: 0,
     };
     cur.maxTurn = Math.max(cur.maxTurn, r.turn_index);
@@ -184,20 +207,97 @@ export function analyzeAntipatterns(
           ? r.context_used_pct
           : Math.max(cur.maxCtxPct, r.context_used_pct);
     }
-    cur.totalInput += r.input_tokens + (r.cache_read_tokens ?? 0);
+    const cacheRead = r.cache_read_tokens ?? 0;
+    const reqInput = r.input_tokens + cacheRead;
+    cur.totalInput += reqInput;
+    cur.totalCacheRead += cacheRead;
+    if (reqInput > cur.peakReqInput) {
+      cur.peakReqInput = reqInput;
+    }
+    const tsMs = Date.parse(r.ts);
+    if (!Number.isNaN(tsMs)) {
+      if (cur.latestTsMs > 0 && tsMs > cur.latestTsMs) {
+        const gapSec = (tsMs - cur.latestTsMs) / 1000;
+        if (gapSec > cur.maxIdleGapSec) {
+          cur.maxIdleGapSec = gapSec;
+        }
+      }
+      if (tsMs >= cur.latestTsMs) {
+        cur.latestTsMs = tsMs;
+        cur.latestReqInput = reqInput;
+      }
+    } else {
+      cur.latestReqInput = reqInput;
+    }
+    if (
+      r.error_code &&
+      (r.error_code.includes("429") || r.error_code.includes("RESOURCE_EXHAUSTED"))
+    ) {
+      cur.recent429Count += 1;
+    }
+    cur.recentWindows.push({ input: r.input_tokens, cacheRead });
+    if (cur.recentWindows.length > 3) {
+      cur.recentWindows.shift();
+    }
     cur.turns += 1;
     longSessions.set(r.session_hash, cur);
   }
 
-  const snowballSessions = [...longSessions.values()].filter(
-    (s) =>
-      s.maxTurn >= 20 ||
-      (s.maxCtxPct !== null && s.maxCtxPct >= 70) ||
-      (s.turns >= 25 && (s.maxTurn > 0 || (s.maxCtxPct !== null && s.maxCtxPct > 0))),
+  const snowballSessions = [...longSessions.values()].filter((s) => {
+    const recentInputSum = s.recentWindows.reduce(
+      (sum, w) => sum + w.input + w.cacheRead,
+      0,
+    );
+    const recentCacheSum = s.recentWindows.reduce((sum, w) => sum + w.cacheRead, 0);
+    const recentHitPct =
+      recentInputSum > 0 ? (recentCacheSum / recentInputSum) * 100 : 0;
+    const sessionHitPct =
+      s.totalInput > 0 ? (s.totalCacheRead / s.totalInput) * 100 : 0;
+
+    const { decision } = evaluateSessionLifecycle(
+      {
+        session_hash: s.sessionHash,
+        is_interactive: true,
+        planner_turns_since_compact: Math.max(s.maxTurn, s.turns),
+        current_input_tokens: Math.max(s.latestReqInput, s.peakReqInput),
+        recent_cache_hit_pct: recentHitPct,
+        idle_gap_sec: s.maxIdleGapSec,
+        recent_429_count: s.recent429Count,
+        recent_overflow_count: 0,
+        model_context_limit: 512_000,
+      },
+      undefined,
+      { nowMs, locale },
+    );
+
+    const highCtxUtilization = s.maxCtxPct !== null && s.maxCtxPct >= 70;
+    const lifecycleFlagged = decision.action !== "HOLD_CACHE";
+    const lowCacheMultiTurn =
+      s.totalInput > 0 &&
+      sessionHitPct < 85 &&
+      (s.maxTurn >= 20 || s.turns >= 25);
+
+    return highCtxUtilization || lifecycleFlagged || lowCacheMultiTurn;
+  });
+
+  const transcriptPeakInput = Math.max(
+    options?.transcriptMeta?.peak_input_tokens ?? 0,
+    options?.transcriptMeta?.latest_input_tokens ?? 0,
   );
+  const allFilteredHealthySmallWarm =
+    filtered.length > 0 &&
+    snowballSessions.length === 0 &&
+    cacheHitRatePct >= 85 &&
+    [...longSessions.values()].every((s) => s.peakReqInput < 160_000);
   const transcriptUncompacted =
-    options?.transcriptMeta &&
-    options.transcriptMeta.steps_since_last_compact >= 30;
+    Boolean(
+      options?.transcriptMeta &&
+        options.transcriptMeta.steps_since_last_compact >= 30 &&
+        !allFilteredHealthySmallWarm &&
+        (transcriptPeakInput >= 160_000 ||
+          (transcriptPeakInput === 0 &&
+            (snowballSessions.length > 0 || filtered.length === 0))),
+    );
 
   if (snowballSessions.length > 0 || transcriptUncompacted) {
     const ctxValues = snowballSessions
@@ -295,6 +395,41 @@ export function analyzeAntipatterns(
         "Stop the agent immediately, inspect the failing command manually, fix the root cause or environment, and resume with a concise summary.",
       estimated_savings_pct: "40–80% on runaway turns",
     });
+  }
+
+  // 4b. Redundant / polling tool calls (non-error context bloat)
+  if (options?.transcriptMeta) {
+    const redundantReads = options.transcriptMeta.redundant_read_file_count ?? 0;
+    const redundantReadPct = options.transcriptMeta.redundant_read_file_pct ?? 0;
+    const pollingDups = options.transcriptMeta.polling_dup_count ?? 0;
+    const pollingDupPct = options.transcriptMeta.polling_dup_rate_pct ?? 0;
+    const hasRedundantReads = redundantReadPct >= 20 && redundantReads >= 5;
+    const hasPollingDups = pollingDupPct >= 15 && pollingDups >= 5;
+
+    if (hasRedundantReads || hasPollingDups) {
+      const parts: string[] = [];
+      if (hasRedundantReads) {
+        parts.push(
+          `${redundantReads} unedited file re-reads (${redundantReadPct}% of read_file calls)`,
+        );
+      }
+      if (hasPollingDups) {
+        parts.push(
+          `${pollingDups} exact-duplicate polling/tool calls (${pollingDupPct}% of all tool calls)`,
+        );
+      }
+      recs.push({
+        id: "redundant_tool_calls",
+        severity:
+          redundantReadPct >= 35 || pollingDupPct >= 30 ? "high" : "medium",
+        category: "redundant_tool_calls",
+        title: "Redundant / polling tool calls inflating session context",
+        evidence: `Transcript recorded ${parts.join(" and ")}.`,
+        action:
+          "Use `quick_outline` + targeted line ranges instead of re-reading unchanged files, and avoid polling `manage_task` / `call_mcp_tool` / `read_board` with identical arguments in loops.",
+        estimated_savings_pct: "15–35%",
+      });
+    }
   }
 
   // 5. Missing .geminiignore context hygiene check (when workspace_dir is inspected)

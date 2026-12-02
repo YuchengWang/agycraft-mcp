@@ -634,4 +634,29 @@ describe("Collectors", () => {
       }),
     ).toBe("unknown");
   });
+
+  it("tracks redundant_read_file_count (resetting on edit/write) and polling_dup_count in parseTranscriptLines", () => {
+    const lines = [
+      JSON.stringify({ role: "tool", tool_name: "read_file", arguments: { Path: "/src/a.ts", StartLine: 1, EndLine: 50 } }),
+      // Unedited re-read (different line range) -> redundant read #1
+      JSON.stringify({ role: "tool", tool_name: "read_file", arguments: { Path: "/src/a.ts", StartLine: 51, EndLine: 100 } }),
+      // Edit /src/a.ts -> clears seen read state for /src/a.ts
+      JSON.stringify({ role: "tool", tool_name: "edit_file", arguments: { Path: "/src/a.ts" } }),
+      // Read after edit -> NOT redundant
+      JSON.stringify({ role: "tool", tool_name: "read_file", arguments: { Path: "/src/a.ts", StartLine: 1, EndLine: 60 } }),
+      // Unedited re-read again -> redundant read #2
+      JSON.stringify({ role: "tool", tool_name: "read_file", arguments: { Path: "/src/a.ts", StartLine: 61, EndLine: 120 } }),
+      // Exact duplicate polling calls (different key order)
+      JSON.stringify({ role: "tool", tool_name: "manage_task", arguments: { Action: "status", TaskId: "t1" } }),
+      JSON.stringify({ role: "tool", tool_name: "manage_task", arguments: { TaskId: "t1", Action: "status" } }),
+      JSON.stringify({ role: "tool", tool_name: "manage_task", arguments: { Action: "status", TaskId: "t1" } }),
+    ];
+
+    const meta = parseTranscriptLines(lines);
+    expect(meta.tool_call_count).toBe(8);
+    expect(meta.redundant_read_file_count).toBe(2);
+    expect(meta.redundant_read_file_pct).toBe(50);
+    expect(meta.polling_dup_count).toBe(2);
+    expect(meta.polling_dup_rate_pct).toBe(25);
+  });
 });

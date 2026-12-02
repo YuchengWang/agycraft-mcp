@@ -1007,4 +1007,79 @@ describe("Analyzers", () => {
       tier: "very_high",
     });
   });
+
+  it("avoids false-positive long_session_snowball on healthy warm-cache low-input sessions and flags redundant_tool_calls", () => {
+    // Healthy warm-cache session at 80K (<160K) with 35 turns should NOT trigger snowball
+    const healthyWarmRecords: UsageRecord[] = Array.from({ length: 35 }, (_, i) =>
+      makeRecord({
+        ts: new Date(nowMs - (35 - i) * 30_000).toISOString(),
+        model: "gemini-4-hydrogen",
+        input_tokens: 4_000,
+        cache_read_tokens: 76_000,
+        output_tokens: 400,
+        turn_index: i + 1,
+        context_used_pct: 15,
+      }),
+    );
+
+    const healthyReport = analyzeAntipatterns(healthyWarmRecords, {
+      window: "24h",
+      nowMs,
+      transcriptMeta: {
+        total_steps: 40,
+        user_turns: 4,
+        assistant_turns: 35,
+        tool_call_count: 10,
+        tool_error_count: 0,
+        max_consecutive_tool_failures: 0,
+        consecutive_failure_tool_type: null,
+        has_compact_event: false,
+        steps_since_last_compact: 40,
+        loop_detected: false,
+        redundant_read_file_count: 1,
+        redundant_read_file_pct: 10,
+        polling_dup_count: 0,
+        polling_dup_rate_pct: 0,
+        peak_input_tokens: 80_000,
+        latest_input_tokens: 80_000,
+      },
+    });
+    expect(healthyReport.recommendations.map((r) => r.category)).not.toContain(
+      "long_session_snowball",
+    );
+    expect(healthyReport.recommendations.map((r) => r.category)).not.toContain(
+      "redundant_tool_calls",
+    );
+
+    // Redundant read_file & polling calls should trigger redundant_tool_calls
+    const redundantReport = analyzeAntipatterns(healthyWarmRecords, {
+      window: "24h",
+      nowMs,
+      transcriptMeta: {
+        total_steps: 40,
+        user_turns: 4,
+        assistant_turns: 35,
+        tool_call_count: 25,
+        tool_error_count: 0,
+        max_consecutive_tool_failures: 0,
+        consecutive_failure_tool_type: null,
+        has_compact_event: false,
+        steps_since_last_compact: 40,
+        loop_detected: false,
+        redundant_read_file_count: 6,
+        redundant_read_file_pct: 40,
+        polling_dup_count: 6,
+        polling_dup_rate_pct: 24,
+        peak_input_tokens: 80_000,
+        latest_input_tokens: 80_000,
+      },
+    });
+    const redRec = redundantReport.recommendations.find(
+      (r) => r.category === "redundant_tool_calls",
+    );
+    expect(redRec).toBeDefined();
+    expect(redRec?.severity).toBe("high");
+    expect(redRec?.evidence).toContain("6 unedited file re-reads");
+    expect(redRec?.evidence).toContain("6 exact-duplicate polling/tool calls");
+  });
 });

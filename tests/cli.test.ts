@@ -386,4 +386,276 @@ describe("CLI commands (doctor, setup, clear-local-data)", () => {
       process.exitCode = prevExit;
     }
   });
+
+  it("doctor audits latest session redundant tool calls and high context watermarks (or degrades to info when absent)", async () => {
+    const coldReport = await runDoctor({
+      cwd: tempDir,
+      homeDir: tempDir,
+      brainDir: null,
+      mcpConfigPaths: [],
+      settingsJsonPaths: [],
+      skipBinaryChecks: true,
+      rollupsDir: join(tempDir, "missing-rollups"),
+    });
+    const coldRedundant = coldReport.checks.find(
+      (c) => c.id === "session_redundant_tool_calls",
+    );
+    const coldWatermark = coldReport.checks.find(
+      (c) => c.id === "session_context_watermark",
+    );
+    expect(coldRedundant?.severity).toBe("info");
+    expect(coldWatermark?.severity).toBe("info");
+
+    // Create a brain session with redundant read_file calls and 180K context
+    const brainDir = join(tempDir, "brain");
+    const logsDir = join(brainDir, "sess-doctor-1", ".system_generated", "logs");
+    await mkdir(logsDir, { recursive: true });
+    const nowIso = new Date().toISOString();
+    const transcriptLines = [
+      JSON.stringify({ step_index: 1, type: "USER_INPUT", source: "USER_EXPLICIT", created_at: nowIso }),
+      JSON.stringify({ role: "tool", tool_name: "read_file", arguments: { Path: "/a.ts", StartLine: 1 } }),
+      JSON.stringify({ role: "tool", tool_name: "read_file", arguments: { Path: "/a.ts", StartLine: 2 } }),
+      JSON.stringify({ role: "tool", tool_name: "read_file", arguments: { Path: "/a.ts", StartLine: 3 } }),
+      JSON.stringify({ role: "tool", tool_name: "read_file", arguments: { Path: "/a.ts", StartLine: 4 } }),
+      JSON.stringify({ role: "tool", tool_name: "read_file", arguments: { Path: "/a.ts", StartLine: 5 } }),
+      JSON.stringify({ role: "tool", tool_name: "read_file", arguments: { Path: "/a.ts", StartLine: 6 } }),
+      JSON.stringify({
+        step_index: 35,
+        type: "PLANNER_RESPONSE",
+        input_tokens: 6_000,
+        cache_read_tokens: 174_000,
+        created_at: nowIso,
+      }),
+    ];
+    await writeFile(join(logsDir, "transcript.jsonl"), transcriptLines.join("\n"), "utf8");
+
+    const hotReport = await runDoctor({
+      cwd: tempDir,
+      homeDir: tempDir,
+      brainDir,
+      mcpConfigPaths: [],
+      settingsJsonPaths: [],
+      skipBinaryChecks: true,
+      rollupsDir: join(tempDir, "missing-rollups"),
+    });
+    const hotRedundant = hotReport.checks.find(
+      (c) => c.id === "session_redundant_tool_calls",
+    );
+    const hotWatermark = hotReport.checks.find(
+      (c) => c.id === "session_context_watermark",
+    );
+    expect(hotRedundant?.severity).toBe("warn");
+    expect(hotWatermark?.severity).toBe("warn");
+  });
+
+  it("supports main(['ignore', ...]) CLI subcommands and rejects invalid arguments", async () => {
+    const logs: string[] = [];
+    const errs: string[] = [];
+    const origLog = console.log;
+    const origErr = console.error;
+    const prevExit = process.exitCode;
+    console.log = (msg?: unknown) => {
+      logs.push(String(msg ?? ""));
+    };
+    console.error = (msg?: unknown) => {
+      errs.push(String(msg ?? ""));
+    };
+
+    try {
+      await cliMain(["ignore", "--help"]);
+      expect(logs.at(-1)).toContain("agycraft-mcp ignore");
+
+      await cliMain(["ignore", "init", "--dir", tempDir, "--dry-run", "--json"]);
+      expect(process.exitCode).toBe(0);
+      const dryOut = JSON.parse(logs.at(-1) ?? "{}") as {
+        ok: boolean;
+        status: string;
+        dry_run: boolean;
+        added_rules: string[];
+      };
+      expect(dryOut.ok).toBe(true);
+      expect(dryOut.status).toBe("created");
+      expect(dryOut.dry_run).toBe(true);
+      expect(dryOut.added_rules.length).toBeGreaterThan(0);
+      await expect(access(join(tempDir, ".geminiignore"))).rejects.toThrow();
+
+      await cliMain(["ignore", "init", `--dir=${tempDir}`, "--json"]);
+      expect(process.exitCode).toBe(0);
+      const createOut = JSON.parse(logs.at(-1) ?? "{}") as { ok: boolean; status: string };
+      expect(createOut.ok).toBe(true);
+      expect(createOut.status).toBe("created");
+
+      await cliMain(["ignore", "unknown"]);
+      expect(process.exitCode).toBe(1);
+
+      await cliMain(["ignore", "init", "--dir"]);
+      expect(process.exitCode).toBe(1);
+
+      await cliMain(["ignore", "init", "--bad-flag"]);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      console.log = origLog;
+      console.error = origErr;
+      process.exitCode = prevExit;
+    }
+  });
+
+  it("supports main(['telemetry', ...]) CLI subcommands and rejects invalid arguments", async () => {
+    const settingsPath = join(tempDir, "telemetry-settings.json");
+    await writeFile(settingsPath, JSON.stringify({ theme: "dark" }), "utf8");
+
+    const logs: string[] = [];
+    const origLog = console.log;
+    const origErr = console.error;
+    const prevExit = process.exitCode;
+    console.log = (msg?: unknown) => {
+      logs.push(String(msg ?? ""));
+    };
+    console.error = () => {};
+
+    try {
+      await cliMain(["telemetry", "--help"]);
+      expect(logs.at(-1)).toContain("agycraft-mcp telemetry");
+
+      await cliMain(["telemetry", "enable", "--settings", settingsPath, "--dry-run", "--json"]);
+      expect(process.exitCode).toBe(0);
+      const dryOut = JSON.parse(logs.at(-1) ?? "{}") as {
+        ok: boolean;
+        dry_run: boolean;
+        log_prompts_safe: boolean;
+      };
+      expect(dryOut.ok).toBe(true);
+      expect(dryOut.dry_run).toBe(true);
+      expect(dryOut.log_prompts_safe).toBe(true);
+
+      await cliMain(["telemetry", "enable", `--settings=${settingsPath}`, "--json"]);
+      expect(process.exitCode).toBe(0);
+      const enableOut = JSON.parse(logs.at(-1) ?? "{}") as {
+        ok: boolean;
+        status: string;
+        telemetry: { logPrompts: boolean; target: string; otlpEndpoint: string };
+      };
+      expect(enableOut.ok).toBe(true);
+      expect(enableOut.status).toBe("enabled");
+      expect(enableOut.telemetry.logPrompts).toBe(false);
+      expect(enableOut.telemetry.target).toBe("local");
+      expect(enableOut.telemetry.otlpEndpoint).toBe("");
+
+      await cliMain(["telemetry", "status", "--settings", settingsPath, "--json"]);
+      expect(process.exitCode).toBe(0);
+      const statusOut = JSON.parse(logs.at(-1) ?? "{}") as {
+        ok: boolean;
+        enabled: boolean;
+        safe: boolean;
+      };
+      expect(statusOut.ok).toBe(true);
+      expect(statusOut.enabled).toBe(true);
+      expect(statusOut.safe).toBe(true);
+
+      await cliMain(["telemetry", "disable", "--settings", settingsPath, "--json"]);
+      expect(process.exitCode).toBe(0);
+      const disableOut = JSON.parse(logs.at(-1) ?? "{}") as { ok: boolean; status: string };
+      expect(disableOut.ok).toBe(true);
+      expect(disableOut.status).toBe("disabled");
+
+      const persisted = JSON.parse(await readFile(settingsPath, "utf8")) as Record<string, unknown>;
+      expect(persisted).toEqual({ theme: "dark" });
+
+      await cliMain(["telemetry", "unknown"]);
+      expect(process.exitCode).toBe(1);
+
+      await cliMain(["telemetry", "status", "--settings"]);
+      expect(process.exitCode).toBe(1);
+
+      await cliMain(["telemetry", "enable", "--bad-flag"]);
+      expect(process.exitCode).toBe(1);
+
+      const brokenPath = join(tempDir, "broken-settings.json");
+      await writeFile(brokenPath, "{invalid-json", "utf8");
+      await cliMain(["telemetry", "status", "--settings", brokenPath, "--json"]);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      console.log = origLog;
+      console.error = origErr;
+      process.exitCode = prevExit;
+    }
+  });
+
+  it("supports main(['hook', ..., '--kind', 'record']) CLI integration and rejects invalid --kind", async () => {
+    const hooksPath = join(tempDir, "hooks.json");
+    await writeFile(
+      hooksPath,
+      JSON.stringify({ statusLine: { type: "command", command: "echo keep" } }),
+      "utf8",
+    );
+
+    const logs: string[] = [];
+    const origLog = console.log;
+    const origErr = console.error;
+    const prevExit = process.exitCode;
+    console.log = (msg?: unknown) => {
+      logs.push(String(msg ?? ""));
+    };
+    console.error = () => {};
+
+    try {
+      await cliMain([
+        "hook",
+        "enable",
+        "--kind",
+        "record",
+        "--settings",
+        hooksPath,
+        "--command",
+        "npx -y agycraft-mcp record",
+        "--dry-run",
+        "--json",
+      ]);
+      expect(process.exitCode).toBe(0);
+      const dryOut = JSON.parse(logs.at(-1) ?? "{}") as {
+        ok: boolean;
+        kind: string;
+        dry_run: boolean;
+      };
+      expect(dryOut.ok).toBe(true);
+      expect(dryOut.kind).toBe("record");
+      expect(dryOut.dry_run).toBe(true);
+
+      await cliMain([
+        "hook",
+        "enable",
+        "--kind=record",
+        "--settings",
+        hooksPath,
+        "--command",
+        "npx -y agycraft-mcp record",
+        "--json",
+      ]);
+      expect(process.exitCode).toBe(0);
+
+      await cliMain(["hook", "status", "--kind", "record", "--settings", hooksPath, "--json"]);
+      expect(process.exitCode).toBe(0);
+      const statusOut = JSON.parse(logs.at(-1) ?? "{}") as {
+        ok: boolean;
+        kind: string;
+        targets: Array<{ enabled: boolean }>;
+      };
+      expect(statusOut.ok).toBe(true);
+      expect(statusOut.kind).toBe("record");
+      expect(statusOut.targets[0]?.enabled).toBe(true);
+
+      await cliMain(["hook", "disable", "--kind=record", "--settings", hooksPath, "--json"]);
+      expect(process.exitCode).toBe(0);
+      expect(JSON.parse(await readFile(hooksPath, "utf8"))).toEqual({
+        statusLine: { type: "command", command: "echo keep" },
+      });
+
+      await cliMain(["hook", "status", "--kind", "invalid"]);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      console.log = origLog;
+      console.error = origErr;
+      process.exitCode = prevExit;
+    }
+  });
 });

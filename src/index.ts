@@ -6,6 +6,22 @@ import {
 } from "./cli/doctor.js";
 import type { CostSummaryWindow } from "./storage/rollups.js";
 import { runPreflight, formatPreflightReport } from "./cli/preflight.js";
+import { runHookCheck } from "./cli/hook-check.js";
+import {
+  formatHookManageResult,
+  runHookDisable,
+  runHookEnable,
+  runHookStatus,
+  type HookKind,
+  type HookTarget,
+} from "./cli/hook-manage.js";
+import { formatIgnoreInitResult, runIgnoreInit } from "./cli/ignore-manage.js";
+import {
+  formatTelemetryManageResult,
+  runTelemetryDisable,
+  runTelemetryEnable,
+  runTelemetryStatus,
+} from "./cli/telemetry-manage.js";
 import { buildSetupInstructions } from "./cli/setup.js";
 import { clearLocalData } from "./cli/clear-local-data.js";
 import { appendUsageRecord } from "./collectors/agy-hook.js";
@@ -38,6 +54,63 @@ function printPreflightHelp(): void {
   );
 }
 
+function printIgnoreHelp(): void {
+  console.log(
+    [
+      "agycraft-mcp ignore — Manage .geminiignore rules",
+      "",
+      "Usage:",
+      "  agycraft-mcp ignore init [--dir <path>] [--dry-run] [--json]",
+      "",
+      "Options:",
+      "  --dir <path>  Target directory containing .geminiignore (default: cwd)",
+      "  --dry-run     Preview changes without writing .geminiignore",
+      "  --json        Output structured JSON",
+    ].join("\n"),
+  );
+}
+
+function printTelemetryHelp(): void {
+  console.log(
+    [
+      "agycraft-mcp telemetry — Manage privacy-safe local Gemini CLI telemetry in settings.json",
+      "",
+      "Usage:",
+      "  agycraft-mcp telemetry enable [--settings <path>] [--dry-run] [--json]",
+      "  agycraft-mcp telemetry disable [--settings <path>] [--dry-run] [--json]",
+      "  agycraft-mcp telemetry status [--settings <path>] [--json]",
+      "",
+      "Options:",
+      "  --settings <path> Override target settings.json path (default: ~/.gemini/settings.json)",
+      "  --dry-run         Preview changes without writing files",
+      "  --json            Output structured JSON",
+    ].join("\n"),
+  );
+}
+
+function printHookHelp(): void {
+  console.log(
+    [
+      "agycraft-mcp hook — Manage Stop / PostInvocation lifecycle hooks in settings.json / hooks.json",
+      "",
+      "Usage:",
+      "  agycraft-mcp hook enable [--kind stop|record] [--target agy|gemini|both] [--settings <path>] [--command <cmd>] [--local] [--lang en|zh|auto] [--dry-run] [--json]",
+      "  agycraft-mcp hook disable [--kind stop|record] [--target agy|gemini|both] [--settings <path>] [--dry-run] [--json]",
+      "  agycraft-mcp hook status [--kind stop|record] [--target agy|gemini|both] [--settings <path>] [--json]",
+      "",
+      "Options:",
+      "  --kind <name>     Hook kind: stop (default, settings.json Stop) or record (~/.gemini/config/hooks.json PostInvocation)",
+      "  --target <name>   Target settings.json: agy (default), gemini, or both (stop kind)",
+      "  --settings <path> Override target settings.json / hooks.json path directly",
+      "  --command <cmd>   Custom hook command string (enable only)",
+      "  --local           Use local dist/index.js path instead of npx (enable only)",
+      "  --lang <val>      Append --lang en|zh|auto to generated hook-check command",
+      "  --dry-run         Preview changes without writing files",
+      "  --json            Output structured JSON",
+    ].join("\n"),
+  );
+}
+
 function printHelp(): void {
   console.log(
     [
@@ -48,6 +121,14 @@ function printHelp(): void {
       "  agycraft-mcp doctor [--cost] [--window 5h|24h|7d] [--lang en|zh|auto] [--json]",
       "                                 Run offline preflight & hygiene check or readonly cost breakdown",
       "  agycraft-mcp preflight [--json] Check live ModelCraft status.json (exits 1 if degraded/429/503)",
+      "  agycraft-mcp ignore init [--dir <path>] [--dry-run] [--json]",
+      "                                 Initialize or append missing .geminiignore rules",
+      "  agycraft-mcp telemetry <enable|disable|status> [--settings <path>] [--dry-run] [--json]",
+      "                                 Manage privacy-safe local Gemini CLI telemetry",
+      "  agycraft-mcp hook <enable|disable|status> [--kind stop|record] [options]",
+      "                                 Manage Stop / PostInvocation record hook registration",
+      "  agycraft-mcp hook-check [--transcript <path>] [--state-file <path>] [--json] [--lang en|zh|auto]",
+      "                                 Lightweight O(1) Stop/PostToolUse lifecycle check (always exits 0)",
       "  agycraft-mcp setup             Print non-destructive, opt-in AGY / Gemini CLI setup snippets",
       "  agycraft-mcp record            Read hook JSON from stdin and append strictly whitelisted numeric metrics",
       "  agycraft-mcp clear-local-data  Safely delete ~/.config/agycraft/usage.jsonl and cache",
@@ -162,6 +243,306 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         console.log(formatPreflightReport(result));
       }
       process.exitCode = result.exit_code;
+      return;
+    }
+
+    case "ignore": {
+      const sub = restArgv[1];
+      if (!sub || sub === "--help" || sub === "-h" || sub === "help") {
+        printIgnoreHelp();
+        return;
+      }
+      if (sub !== "init") {
+        console.error(`Unknown ignore subcommand: ${sub}`);
+        printIgnoreHelp();
+        process.exitCode = 1;
+        return;
+      }
+
+      const subArgs = restArgv.slice(2);
+      if (subArgs.includes("--help") || subArgs.includes("-h")) {
+        printIgnoreHelp();
+        return;
+      }
+
+      let dir: string | undefined;
+      let dryRun = false;
+      let asJson = false;
+
+      try {
+        for (let i = 0; i < subArgs.length; i += 1) {
+          const arg = subArgs[i];
+          if (arg === undefined) {
+            continue;
+          }
+          if (arg === "--json") {
+            asJson = true;
+            continue;
+          }
+          if (arg === "--dry-run") {
+            dryRun = true;
+            continue;
+          }
+          if (arg === "--dir" || arg.startsWith("--dir=")) {
+            const val = arg === "--dir" ? subArgs[++i] : arg.slice("--dir=".length);
+            if (!val) {
+              throw new Error("Missing value for --dir.");
+            }
+            dir = val;
+            continue;
+          }
+          throw new Error(`Unknown option for ignore init: ${arg}`);
+        }
+
+        const result = await runIgnoreInit({
+          ...(dir ? { dir } : {}),
+          ...(dryRun ? { dryRun: true } : {}),
+          ...(asJson ? { json: true } : {}),
+        });
+
+        console.log(formatIgnoreInitResult(result, asJson));
+        process.exitCode = result.ok ? 0 : 1;
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exitCode = 1;
+      }
+      return;
+    }
+
+    case "telemetry": {
+      const sub = restArgv[1];
+      if (!sub || sub === "--help" || sub === "-h" || sub === "help") {
+        printTelemetryHelp();
+        return;
+      }
+      if (sub !== "enable" && sub !== "disable" && sub !== "status") {
+        console.error(`Unknown telemetry subcommand: ${sub}`);
+        printTelemetryHelp();
+        process.exitCode = 1;
+        return;
+      }
+
+      const subArgs = restArgv.slice(2);
+      if (subArgs.includes("--help") || subArgs.includes("-h")) {
+        printTelemetryHelp();
+        return;
+      }
+
+      let settingsPath: string | undefined;
+      let dryRun = false;
+      let asJson = false;
+
+      try {
+        for (let i = 0; i < subArgs.length; i += 1) {
+          const arg = subArgs[i];
+          if (arg === undefined) {
+            continue;
+          }
+          if (arg === "--json") {
+            asJson = true;
+            continue;
+          }
+          if (arg === "--dry-run") {
+            dryRun = true;
+            continue;
+          }
+          if (arg === "--settings" || arg.startsWith("--settings=")) {
+            const val = arg === "--settings" ? subArgs[++i] : arg.slice("--settings=".length);
+            if (!val) {
+              throw new Error("Missing value for --settings.");
+            }
+            settingsPath = val;
+            continue;
+          }
+          throw new Error(`Unknown option for telemetry ${sub}: ${arg}`);
+        }
+
+        const result =
+          sub === "enable"
+            ? await runTelemetryEnable({
+                ...(settingsPath ? { settingsPath } : {}),
+                ...(dryRun ? { dryRun: true } : {}),
+              })
+            : sub === "disable"
+              ? await runTelemetryDisable({
+                  ...(settingsPath ? { settingsPath } : {}),
+                  ...(dryRun ? { dryRun: true } : {}),
+                })
+              : await runTelemetryStatus({
+                  ...(settingsPath ? { settingsPath } : {}),
+                });
+
+        if (asJson) {
+          console.log(JSON.stringify(result, null, 2));
+        } else {
+          console.log(formatTelemetryManageResult(result));
+        }
+        process.exitCode = result.ok ? 0 : 1;
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exitCode = 1;
+      }
+      return;
+    }
+
+    case "hook": {
+      const sub = restArgv[1];
+      if (!sub || sub === "--help" || sub === "-h" || sub === "help") {
+        printHookHelp();
+        return;
+      }
+      if (sub !== "enable" && sub !== "disable" && sub !== "status") {
+        console.error(`Unknown hook subcommand: ${sub}`);
+        printHookHelp();
+        process.exitCode = 1;
+        return;
+      }
+
+      const subArgs = restArgv.slice(2);
+      if (subArgs.includes("--help") || subArgs.includes("-h")) {
+        printHookHelp();
+        return;
+      }
+
+      let kind: HookKind = "stop";
+      let target: HookTarget = "agy";
+      let settingsPath: string | undefined;
+      let command: string | undefined;
+      let local = false;
+      let dryRun = false;
+      let asJson = false;
+
+      try {
+        for (let i = 0; i < subArgs.length; i += 1) {
+          const arg = subArgs[i];
+          if (arg === undefined) {
+            continue;
+          }
+          if (arg === "--json") {
+            asJson = true;
+            continue;
+          }
+          if (arg === "--dry-run") {
+            dryRun = true;
+            continue;
+          }
+          if (arg === "--local") {
+            local = true;
+            continue;
+          }
+          if (arg === "--kind" || arg.startsWith("--kind=")) {
+            const val = arg === "--kind" ? subArgs[++i] : arg.slice("--kind=".length);
+            if (val !== "stop" && val !== "record") {
+              throw new Error(`Invalid --kind value "${val ?? ""}". Expected: stop or record.`);
+            }
+            kind = val;
+            continue;
+          }
+          if (arg === "--target" || arg.startsWith("--target=")) {
+            const val = arg === "--target" ? subArgs[++i] : arg.slice("--target=".length);
+            if (val !== "agy" && val !== "gemini" && val !== "both") {
+              throw new Error(`Invalid --target value "${val ?? ""}". Expected: agy, gemini, or both.`);
+            }
+            target = val;
+            continue;
+          }
+          if (arg === "--settings" || arg.startsWith("--settings=")) {
+            const val = arg === "--settings" ? subArgs[++i] : arg.slice("--settings=".length);
+            if (!val) {
+              throw new Error("Missing value for --settings.");
+            }
+            settingsPath = val;
+            continue;
+          }
+          if (arg === "--command" || arg.startsWith("--command=")) {
+            const val = arg === "--command" ? subArgs[++i] : arg.slice("--command=".length);
+            if (val === undefined) {
+              throw new Error("Missing value for --command.");
+            }
+            command = val;
+            continue;
+          }
+          throw new Error(`Unknown option for hook ${sub}: ${arg}`);
+        }
+
+        const result =
+          sub === "enable"
+            ? await runHookEnable({
+                kind,
+                target,
+                ...(settingsPath ? { settingsPath } : {}),
+                ...(command !== undefined ? { command } : {}),
+                ...(local ? { local: true } : {}),
+                ...(langArg ? { lang: langArg } : {}),
+                ...(dryRun ? { dryRun: true } : {}),
+              })
+            : sub === "disable"
+              ? await runHookDisable({
+                  kind,
+                  target,
+                  ...(settingsPath ? { settingsPath } : {}),
+                  ...(dryRun ? { dryRun: true } : {}),
+                })
+              : await runHookStatus({
+                  kind,
+                  target,
+                  ...(settingsPath ? { settingsPath } : {}),
+                });
+
+        if (asJson) {
+          console.log(JSON.stringify(result, null, 2));
+        } else {
+          console.log(formatHookManageResult(result));
+        }
+        process.exitCode = result.ok ? 0 : 1;
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exitCode = 1;
+      }
+      return;
+    }
+
+    case "hook-check": {
+      const asJson = restArgv.includes("--json");
+      let transcriptPath: string | undefined;
+      let stateFilePath: string | undefined;
+
+      const tIdx = restArgv.indexOf("--transcript");
+      if (tIdx !== -1 && restArgv[tIdx + 1]) {
+        transcriptPath = restArgv[tIdx + 1];
+      }
+      const sIdx = restArgv.indexOf("--state-file");
+      if (sIdx !== -1 && restArgv[sIdx + 1]) {
+        stateFilePath = restArgv[sIdx + 1];
+      }
+
+      try {
+        const result = await runHookCheck({
+          ...(transcriptPath ? { transcriptPath } : {}),
+          ...(stateFilePath ? { stateFilePath } : {}),
+          ...(langArg ? { lang: langArg } : {}),
+        });
+        if (asJson) {
+          console.log(
+            JSON.stringify({
+              ...result.decision,
+              transcript_found: result.transcript_found,
+              ...(result.metrics
+                ? {
+                    session_hash: result.metrics.session_hash,
+                    current_input_tokens: result.metrics.current_input_tokens,
+                    recent_cache_hit_pct: result.metrics.recent_cache_hit_pct,
+                  }
+                : {}),
+            }),
+          );
+        } else if (result.decision.should_notify && result.decision.message) {
+          console.error(result.decision.message);
+        }
+      } catch {
+        // Non-blocking hook: always exit 0
+      }
+      process.exitCode = 0;
       return;
     }
 

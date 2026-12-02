@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
@@ -33,9 +34,90 @@ export interface TranscriptStructuralMeta {
   has_compact_event: boolean;
   steps_since_last_compact: number;
   loop_detected: boolean;
+  redundant_read_file_count?: number;
+  redundant_read_file_pct?: number;
+  polling_dup_count?: number;
+  polling_dup_rate_pct?: number;
+  peak_input_tokens?: number;
+  latest_input_tokens?: number;
 }
 
 const SAFE_TOOL_NAME_RE = /^[a-zA-Z0-9._-]{1,48}$/;
+const READ_FILE_TOOLS = new Set(["read_file", "view_file"]);
+const WRITE_EDIT_TOOLS = new Set([
+  "edit_file",
+  "write_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "mcp_agy-fast_fast_apply_edits",
+]);
+
+function hashOpaqueValue(raw: string): string {
+  return createHash("sha256").update(raw).digest("hex");
+}
+
+function stableSerialize(val: unknown): string {
+  if (val === null || val === undefined) {
+    return "null";
+  }
+  if (typeof val !== "object") {
+    return JSON.stringify(val);
+  }
+  if (Array.isArray(val)) {
+    return `[${val.map((item) => stableSerialize(item)).join(",")}]`;
+  }
+  const obj = val as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableSerialize(obj[k])}`).join(",")}}`;
+}
+
+function parseMaybeJsonArgs(raw: unknown): unknown {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      try {
+        return JSON.parse(trimmed);
+      } catch {
+        return raw;
+      }
+    }
+  }
+  return raw ?? null;
+}
+
+function extractFilePathsFromArgs(args: unknown): string[] {
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    return [];
+  }
+  const obj = args as Record<string, unknown>;
+  const paths: string[] = [];
+  for (const key of [
+    "Path",
+    "path",
+    "file_path",
+    "AbsolutePath",
+    "target_file",
+    "TargetFile",
+    "file",
+  ]) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      paths.push(val.trim());
+    }
+  }
+  if (Array.isArray(obj.edits)) {
+    for (const item of obj.edits) {
+      if (item && typeof item === "object") {
+        const itemObj = item as Record<string, unknown>;
+        const p = itemObj.path ?? itemObj.file_path ?? itemObj.Path;
+        if (typeof p === "string" && p.trim().length > 0) {
+          paths.push(p.trim());
+        }
+      }
+    }
+  }
+  return paths;
+}
 
 function sanitizeToolCategory(raw: unknown): string {
   if (typeof raw !== "string") {
@@ -82,6 +164,48 @@ export function parseTranscriptLines(
   let maxConsecutiveFailures = 0;
   let maxFailureTool: string | null = null;
 
+  const seenReadFileHashes = new Set<string>();
+  const seenToolCallHashes = new Set<string>();
+  let readFileCount = 0;
+  let redundantReadFileCount = 0;
+  let pollingDupCount = 0;
+  let peakInputTokens = 0;
+  let latestInputTokens = 0;
+
+  const trackToolRedundancy = (toolName: string, rawArgs: unknown): void => {
+    const parsedArgs = parseMaybeJsonArgs(rawArgs);
+    const sigHash = hashOpaqueValue(`${toolName}\0${stableSerialize(parsedArgs)}`);
+    if (seenToolCallHashes.has(sigHash)) {
+      pollingDupCount += 1;
+    } else {
+      seenToolCallHashes.add(sigHash);
+    }
+
+    if (READ_FILE_TOOLS.has(toolName)) {
+      readFileCount += 1;
+      const paths = extractFilePathsFromArgs(parsedArgs);
+      if (paths.length > 0) {
+        let anyRedundant = false;
+        for (const p of paths) {
+          const ph = hashOpaqueValue(p);
+          if (seenReadFileHashes.has(ph)) {
+            anyRedundant = true;
+          } else {
+            seenReadFileHashes.add(ph);
+          }
+        }
+        if (anyRedundant) {
+          redundantReadFileCount += 1;
+        }
+      }
+    } else if (WRITE_EDIT_TOOLS.has(toolName)) {
+      const paths = extractFilePathsFromArgs(parsedArgs);
+      for (const p of paths) {
+        seenReadFileHashes.delete(hashOpaqueValue(p));
+      }
+    }
+  };
+
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) {
@@ -106,7 +230,30 @@ export function parseTranscriptLines(
     if (eventType === "compact" || eventType === "compaction") {
       hasCompactEvent = true;
       stepsSinceLastCompact = 0;
+      seenReadFileHashes.clear();
       continue;
+    }
+
+    const usageObj =
+      parsed.usage && typeof parsed.usage === "object" && !Array.isArray(parsed.usage)
+        ? (parsed.usage as Record<string, unknown>)
+        : {};
+    const stepInput = firstNonNegInt(
+      parsed.input_tokens,
+      usageObj.input_tokens,
+      usageObj.prompt_tokens,
+    );
+    const stepCacheRead = firstNonNegInt(
+      parsed.cache_read_tokens,
+      usageObj.cache_read_tokens,
+      usageObj.cached_content_token_count,
+    );
+    const stepTotalInput = stepInput + stepCacheRead;
+    if (stepTotalInput > 0) {
+      latestInputTokens = stepTotalInput;
+      if (stepTotalInput > peakInputTokens) {
+        peakInputTokens = stepTotalInput;
+      }
     }
 
     if (
@@ -136,6 +283,10 @@ export function parseTranscriptLines(
         }
         const tcObj = tc as Record<string, unknown>;
         const toolName = sanitizeToolCategory(tcObj.tool_name ?? tcObj.name);
+        trackToolRedundancy(
+          toolName,
+          tcObj.arguments ?? tcObj.args ?? tcObj.input ?? tcObj.params,
+        );
         const failed =
           tcObj.is_error === true ||
           tcObj.status === "error" ||
@@ -171,6 +322,10 @@ export function parseTranscriptLines(
     if (isToolEvent) {
       toolCallCount += 1;
       const toolName = sanitizeToolCategory(parsed.tool_name ?? parsed.name);
+      trackToolRedundancy(
+        toolName,
+        parsed.arguments ?? parsed.args ?? parsed.input ?? parsed.params,
+      );
       const failed =
         parsed.is_error === true ||
         parsed.status === "error" ||
@@ -207,6 +362,18 @@ export function parseTranscriptLines(
     has_compact_event: hasCompactEvent,
     steps_since_last_compact: stepsSinceLastCompact,
     loop_detected: maxConsecutiveFailures >= loopThreshold,
+    redundant_read_file_count: redundantReadFileCount,
+    redundant_read_file_pct:
+      readFileCount > 0
+        ? Math.round((redundantReadFileCount / readFileCount) * 1000) / 10
+        : 0,
+    polling_dup_count: pollingDupCount,
+    polling_dup_rate_pct:
+      toolCallCount > 0
+        ? Math.round((pollingDupCount / toolCallCount) * 1000) / 10
+        : 0,
+    peak_input_tokens: peakInputTokens,
+    latest_input_tokens: latestInputTokens,
   };
 }
 
@@ -222,6 +389,12 @@ export function emptyTranscriptMeta(): TranscriptStructuralMeta {
     has_compact_event: false,
     steps_since_last_compact: 0,
     loop_detected: false,
+    redundant_read_file_count: 0,
+    redundant_read_file_pct: 0,
+    polling_dup_count: 0,
+    polling_dup_rate_pct: 0,
+    peak_input_tokens: 0,
+    latest_input_tokens: 0,
   };
 }
 

@@ -11,6 +11,12 @@ import {
 } from "../collectors/channel-registry.js";
 import { getLocalizedBehavior, resolveLocale } from "../i18n.js";
 import { getSnapshotsDir } from "../paths.js";
+import { analyzeTranscriptStructure } from "../collectors/transcript-meta.js";
+import { evaluateSessionLifecycle } from "../analyzers/session-lifecycle.js";
+import {
+  extractTranscriptTailLifecycleMetrics,
+  findLatestTranscriptPath,
+} from "./hook-check.js";
 import {
   queryRollups,
   readRollupCostSummary,
@@ -70,6 +76,7 @@ export interface DoctorOptions {
   skipBinaryChecks?: boolean;
   rollupsDir?: string;
   snapshotsDir?: string;
+  brainDir?: string | null;
   authMode?: AuthMode;
   channels?: ChannelsSnapshot | ChannelRegistry;
   nowMs?: number;
@@ -696,6 +703,94 @@ export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> 
         title: `Deprecated/removed model(s) detected in last 24h (${w24h.deprecated_models_in_use.length})`,
         detail: `Used recently: ${depList}.`,
         fix_hint: `Migrate to recommended replacements: ${hints}.`,
+      });
+    }
+  }
+
+  // 8b. Latest session redundant tool-call & context-watermark check (offline, zero-plaintext)
+  const effectiveBrainDir =
+    options?.brainDir !== undefined
+      ? options.brainDir
+      : options?.homeDir
+        ? join(options.homeDir, ".gemini", "antigravity-cli", "brain")
+        : undefined;
+  const latestTranscript = await findLatestTranscriptPath(effectiveBrainDir);
+  if (!latestTranscript) {
+    checks.push({
+      id: "session_redundant_tool_calls",
+      category: "context_hygiene",
+      severity: "info",
+      title: "Session tool-call hygiene: no local AGY transcript found",
+      detail:
+        "No active transcript.jsonl found to audit redundant file re-reads or polling duplicates.",
+    });
+    checks.push({
+      id: "session_context_watermark",
+      category: "cost_usage",
+      severity: "info",
+      title: "Session context watermark: no active transcript found",
+      detail:
+        "No active transcript.jsonl found to inspect per-request token watermarks (160K/240K/360K).",
+    });
+  } else {
+    const [transcriptMeta, tailMetrics] = await Promise.all([
+      analyzeTranscriptStructure(latestTranscript),
+      extractTranscriptTailLifecycleMetrics(latestTranscript, {
+        nowMs: options?.nowMs,
+      }),
+    ]);
+
+    const redundantReads = transcriptMeta.redundant_read_file_count ?? 0;
+    const redundantReadPct = transcriptMeta.redundant_read_file_pct ?? 0;
+    const pollingDups = transcriptMeta.polling_dup_count ?? 0;
+    const pollingDupPct = transcriptMeta.polling_dup_rate_pct ?? 0;
+    const hasRedundancyRisk =
+      (redundantReadPct >= 20 && redundantReads >= 5) ||
+      (pollingDupPct >= 15 && pollingDups >= 5);
+
+    checks.push({
+      id: "session_redundant_tool_calls",
+      category: "context_hygiene",
+      severity: hasRedundancyRisk ? "warn" : "ok",
+      title: hasRedundancyRisk
+        ? `Redundant tool calls detected in latest session (${redundantReads} re-reads / ${pollingDups} exact dups)`
+        : "Latest session tool-call redundancy is healthy",
+      detail: `Redundant unedited read_file: ${redundantReads} (${redundantReadPct}%); exact-duplicate polling calls: ${pollingDups} (${pollingDupPct}% across ${transcriptMeta.tool_call_count} tool calls).`,
+      ...(hasRedundancyRisk
+        ? {
+            fix_hint:
+              "Use `quick_outline` + targeted line ranges instead of re-reading unchanged files, and avoid polling `manage_task` / `call_mcp_tool` / `read_board` in loops.",
+          }
+        : {}),
+    });
+
+    if (tailMetrics && tailMetrics.current_input_tokens > 0) {
+      const { decision } = evaluateSessionLifecycle(tailMetrics, undefined, {
+        nowMs: options?.nowMs,
+        locale,
+      });
+      const highWatermark = decision.action !== "HOLD_CACHE";
+      const kTokens = Math.round(tailMetrics.current_input_tokens / 1000);
+      checks.push({
+        id: "session_context_watermark",
+        category: "cost_usage",
+        severity: highWatermark ? "warn" : "ok",
+        title: highWatermark
+          ? `Latest session context watermark elevated (~${kTokens}K tokens -> ${decision.action})`
+          : `Latest session context watermark healthy (~${kTokens}K tokens, ${tailMetrics.recent_cache_hit_pct}% KV hit)`,
+        detail: `Current input: ${tailMetrics.current_input_tokens.toLocaleString()} tokens | Recent KV cache hit: ${tailMetrics.recent_cache_hit_pct}% | Lifecycle: ${decision.action} (${decision.reason_code}).`,
+        ...(highWatermark && decision.message
+          ? { fix_hint: decision.message }
+          : {}),
+      });
+    } else {
+      checks.push({
+        id: "session_context_watermark",
+        category: "cost_usage",
+        severity: "info",
+        title: "Session context watermark: no token telemetry in latest transcript",
+        detail:
+          "Latest transcript.jsonl has no per-request input/cache token fields yet.",
       });
     }
   }
