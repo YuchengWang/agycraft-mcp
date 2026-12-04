@@ -1,6 +1,6 @@
 {
   "name": "agycraft-mcp",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Privacy-first local MCP server & CLI doctor for Antigravity (AGY) and Gemini CLI — token usage audit, KV cache diagnostics, error attribution, and model selection.",
   "license": "MIT",
   "repository": {

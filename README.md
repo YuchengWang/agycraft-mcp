@@ -169,6 +169,12 @@ Special thanks to **Dr. Jessica Rudd** — Google Developer Expert (GDE) in GenA
 
 ## Release History / Changelog
 
+### `v0.2.4` (2026-12-04)
+
+- **Consecutive & Sliding-Window `polling_loop` Detection**: Upgraded `collectTranscriptMeta` and `antipatterns` to detect consecutive and sliding-window polling sequences, eliminating miss-detections in long sessions where polling accounts for `< 15%` of total tool calls.
+- **Context-Depth Weighted Waste Quantification & `>= 100K` High Alerts**: Quantified `polling_wasted_tokens` and `estimated_wasted_usd` weighted by per-turn context depth, escalating to `high` severity when polling occurs at `>= 100K` context tokens.
+- **Structured Prescriptions & Cross-Client `transcript.jsonl` Discovery**: Added structured `polling_loop` remediation prescriptions in `get_saving_recommendations` and automatic `transcript.jsonl` probing across both `antigravity` and `antigravity-cli`.
+
 ### `v0.2.2` (2026-12-02)
 
 - **Bilingual Adaptive Output (`lang: "en" | "zh" | "auto"`) & `src/i18n.ts`**: Added bilingual localization across MCP tool responses and CLI diagnostics with `src/i18n.ts`, synchronized bilingual `snapshots/*.json`, and **99/99** unit tests passing.

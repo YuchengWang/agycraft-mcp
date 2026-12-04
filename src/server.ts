@@ -18,7 +18,9 @@ import {
   collectTranscriptUsageRecords,
   scanTranscriptActivity,
   type TranscriptActivityFallback,
+  type TranscriptStructuralMeta,
 } from "./collectors/transcript-meta.js";
+import { findLatestTranscriptPath } from "./cli/hook-check.js";
 import { analyzeTokenWindow, resolveDataMode } from "./analyzers/token-window.js";
 import { analyzeAntipatterns } from "./analyzers/antipatterns.js";
 import { diagnoseError } from "./analyzers/error-diagnoser.js";
@@ -206,12 +208,27 @@ function buildActivitySummary(
   return `${stats.session_count} active AGY session(s) (${stats.turn_count.toLocaleString()} turns) in last ${windowLabel} window${resetPart} (exact token counts require running agycraft-mcp setup).`;
 }
 
+function buildPollingWasteSummary(meta: TranscriptStructuralMeta | null) {
+  if (!meta || (!meta.polling_loop_detected && (meta.polling_wasted_tokens ?? 0) === 0)) {
+    return undefined;
+  }
+  return {
+    polling_loop_detected: meta.polling_loop_detected ?? false,
+    polling_sequence_count: meta.polling_sequence_count ?? 0,
+    polling_streak_max: meta.polling_streak_max ?? 0,
+    polling_wasted_tokens: meta.polling_wasted_tokens ?? 0,
+    polling_waste_pct: meta.polling_waste_pct ?? 0,
+    polling_peak_context_tokens: meta.polling_peak_context_tokens ?? 0,
+    polling_tools: meta.polling_tools ?? [],
+  };
+}
+
 export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
   const client = deps.snapshotClient ?? new SnapshotClient();
 
   const server = new McpServer({
     name: "agycraft-mcp",
-    version: "0.2.3",
+    version: "0.2.4",
   });
 
   // 1. analyze_token_usage
@@ -299,6 +316,12 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
             ? `Local hook events (${tot.requests} record(s)) were recorded without token or model fields. Refer to the official AGY/CLI quota UI for authoritative remaining %, or enable Gemini CLI OTel for exact local token counts.`
             : undefined;
 
+        const latestTranscriptPath = await findLatestTranscriptPath(deps.brainDir);
+        const latestTranscriptMeta = latestTranscriptPath
+          ? await analyzeTranscriptStructure(latestTranscriptPath)
+          : null;
+        const pollingWasteSummary = buildPollingWasteSummary(latestTranscriptMeta);
+
         return {
           content: [
             {
@@ -331,6 +354,9 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
                   below_kv_cache_threshold_requests: tot.below_kv_cache_threshold_requests,
                   estimated_total_usd: tot.estimated_total_usd,
                   estimated_cache_savings_usd: tot.estimated_cache_savings_usd,
+                  ...(pollingWasteSummary
+                    ? { polling_waste_summary: pollingWasteSummary }
+                    : {}),
                   time_series: rollupRes.time_series,
                   time_series_meta: rollupRes.time_series_meta,
                   models_snapshot_source: modelsSnap.source,
@@ -391,6 +417,12 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
           }
         : analysis;
 
+      const latestTranscriptPath = await findLatestTranscriptPath(deps.brainDir);
+      const latestTranscriptMeta = latestTranscriptPath
+        ? await analyzeTranscriptStructure(latestTranscriptPath)
+        : null;
+      const pollingWasteSummary = buildPollingWasteSummary(latestTranscriptMeta);
+
       return {
         content: [
           {
@@ -400,6 +432,9 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
                 ...(activitySummary ? { activity_summary: activitySummary } : {}),
                 ...finalAnalysis,
                 session_count: effectiveSessionCount,
+                ...(pollingWasteSummary
+                  ? { polling_waste_summary: pollingWasteSummary }
+                  : {}),
                 ...(transcriptFallback
                   ? { transcript_activity_fallback: transcriptFallback }
                   : {}),
@@ -458,13 +493,15 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
         lang === "auto" && deps.defaultLang
           ? resolveLocale(deps.defaultLang, process.env)
           : resolveLocale(lang, process.env);
+      const resolvedTranscriptPath =
+        transcript_path ?? (await findLatestTranscriptPath(deps.brainDir));
       const [modelsSnap, channelsSnap, projectHash, transcriptMeta, hasGeminiIgnore] =
         await Promise.all([
           client.get("models"),
           client.get("channels"),
           resolveScopeProjectHash(scope, workspace_dir, deps),
-          transcript_path
-            ? analyzeTranscriptStructure(transcript_path, loopThreshold)
+          resolvedTranscriptPath
+            ? analyzeTranscriptStructure(resolvedTranscriptPath, loopThreshold)
             : Promise.resolve(null),
           workspace_dir
             ? access(join(workspace_dir, ".geminiignore"))

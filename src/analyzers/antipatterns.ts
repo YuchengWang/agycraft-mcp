@@ -26,6 +26,7 @@ export interface SavingRecommendation {
     | "thinking_downgrade"
     | "infinite_loop_warning"
     | "redundant_tool_calls"
+    | "polling_loop"
     | "missing_geminiignore"
     | "low_kv_cache_efficiency"
     | "peak_window_misalignment"
@@ -35,6 +36,8 @@ export interface SavingRecommendation {
   evidence: string;
   action: string;
   estimated_savings_pct: string;
+  estimated_wasted_usd?: number;
+  polling_wasted_tokens?: number;
 }
 
 export interface BehaviorSummaryTopModel {
@@ -428,6 +431,61 @@ export function analyzeAntipatterns(
         action:
           "Use `quick_outline` + targeted line ranges instead of re-reading unchanged files, and avoid polling `manage_task` / `call_mcp_tool` / `read_board` with identical arguments in loops.",
         estimated_savings_pct: "15–35%",
+      });
+    }
+
+    // 4c. Dedicated polling_loop detector (consecutive/windowed sequence, immune to 15% global dilution)
+    const pollingLoopDetected = options.transcriptMeta.polling_loop_detected === true;
+    const pollingSeqCount = options.transcriptMeta.polling_sequence_count ?? 0;
+    const pollingStreakMax = options.transcriptMeta.polling_streak_max ?? 0;
+    const pollingWastedTokens = options.transcriptMeta.polling_wasted_tokens ?? 0;
+    const pollingWastePct = options.transcriptMeta.polling_waste_pct ?? 0;
+    const pollingPeakContext = options.transcriptMeta.polling_peak_context_tokens ?? 0;
+    const pollingTools = options.transcriptMeta.polling_tools ?? [];
+
+    if (pollingLoopDetected && pollingSeqCount >= 2) {
+      const modelCounts = new Map<string, number>();
+      for (const r of filtered) {
+        modelCounts.set(r.model, (modelCounts.get(r.model) ?? 0) + 1);
+      }
+      let dominantModelName = "unknown";
+      let maxModelCount = 0;
+      for (const [m, c] of modelCounts.entries()) {
+        if (c > maxModelCount) {
+          maxModelCount = c;
+          dominantModelName = m;
+        }
+      }
+      const { totalUsd: pollingWastedUsd } = estimateTokenCosts(
+        {
+          model: dominantModelName,
+          uncachedInputTokens: Math.round(
+            pollingWastedTokens * (1 - cacheHitRatePct / 100),
+          ),
+          cacheReadTokens: Math.round(pollingWastedTokens * (cacheHitRatePct / 100)),
+          outputTokens: 0,
+        },
+        options?.models ?? [],
+      );
+      const roundedWastedUsd = Math.round(pollingWastedUsd * 10000) / 10000;
+      const isHighDepth = pollingPeakContext >= 100_000;
+      const contextLabel =
+        pollingPeakContext > 0
+          ? `${Math.round(pollingPeakContext / 1000)}K+`
+          : "high";
+
+      recs.push({
+        id: "polling_loop",
+        severity: isHighDepth ? "high" : "medium",
+        category: "polling_loop",
+        title: `Polling loop detected (${pollingStreakMax} consecutive, ${pollingSeqCount} polling turns${isHighDepth ? ` at ${contextLabel} context` : ""})`,
+        evidence: `Transcript recorded ${pollingSeqCount} polling turns (max streak: ${pollingStreakMax}; tools: ${pollingTools.join(", ") || "manage_task"}) at up to ${pollingPeakContext.toLocaleString()} input context tokens, wasting ~${pollingWastedTokens.toLocaleString()} tokens (${pollingWastePct}% of session tokens, ~$${roundedWastedUsd.toFixed(4)} USD).`,
+        action:
+          "Stop polling `manage_task(Action=\"status\"|\"list\")`. Pass `NotificationTimeoutSeconds` to `run_command` and immediately end your turn to wait for reactive background completion notifications (Reactive Wakeup); for >=60s tasks, run in background from the coordinator and pair with `agy-fast` `PreToolUse` soft-blocking.",
+        estimated_savings_pct:
+          pollingWastePct >= 1 ? `${Math.round(pollingWastePct)}%` : "10–25%",
+        estimated_wasted_usd: roundedWastedUsd,
+        polling_wasted_tokens: pollingWastedTokens,
       });
     }
   }

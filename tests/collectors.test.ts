@@ -659,4 +659,77 @@ describe("Collectors", () => {
     expect(meta.polling_dup_count).toBe(2);
     expect(meta.polling_dup_rate_pct).toBe(25);
   });
+
+  it("detects consecutive and sliding-window polling_loop at 135K+ depth without 15% dilution and ignores Action=kill", () => {
+    const lines: string[] = [];
+    // 90 normal read_file/edit_file turns at ~50K context (so polling global ratio is < 7%)
+    for (let i = 0; i < 90; i++) {
+      lines.push(
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          input_tokens: 2000,
+          cache_read_tokens: 48000,
+          output_tokens: 200,
+          tool_calls: [{ name: "edit_file", args: { Path: `/src/f${i}.ts` } }],
+        }),
+      );
+    }
+    // 6 consecutive manage_task(Action='"status"' / "list") polling turns at 135K+ depth
+    for (let i = 0; i < 6; i++) {
+      lines.push(
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          input_tokens: 3000,
+          cache_read_tokens: 135000,
+          output_tokens: 100,
+          tool_calls: [
+            {
+              name: "manage_task",
+              args: {
+                Action: i % 2 === 0 ? '"status"' : "list",
+                TaskId: `task-${i}`,
+              },
+            },
+          ],
+        }),
+      );
+    }
+    // Action="kill" should NOT count as polling
+    lines.push(
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        input_tokens: 3000,
+        cache_read_tokens: 135000,
+        output_tokens: 100,
+        tool_calls: [{ name: "manage_task", args: { Action: '"kill"', TaskId: "task-0" } }],
+      }),
+    );
+
+    const meta = parseTranscriptLines(lines);
+    expect(meta.polling_loop_detected).toBe(true);
+    expect(meta.polling_streak_max).toBe(6);
+    expect(meta.polling_sequence_count).toBe(6);
+    expect(meta.polling_tools).toEqual(["manage_task"]);
+    expect(meta.polling_peak_context_tokens).toBe(138000);
+    expect(meta.polling_wasted_tokens).toBe(6 * (3000 + 135000 + 100));
+    expect(meta.polling_waste_pct).toBeGreaterThan(10);
+    // Global duplicate rate is 0% because TaskId varied each turn
+    expect(meta.polling_dup_count).toBe(0);
+  });
+
+  it("detects sliding-window polling_loop (>=3 in 5 tool turns) even when interleaved", () => {
+    const lines = [
+      JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 50000, output_tokens: 100, tool_calls: [{ name: "manage_task", args: { Action: "status" } }] }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 51000, output_tokens: 100, tool_calls: [{ name: "read_file", args: { Path: "/a.ts" } }] }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 52000, output_tokens: 100, tool_calls: [{ name: "manage_task", args: { Action: "list" } }] }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 53000, output_tokens: 100, tool_calls: [{ name: "edit_file", args: { Path: "/b.ts" } }] }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 54000, output_tokens: 100, tool_calls: [{ name: "manage_task", args: { Action: "status" } }] }),
+    ];
+
+    const meta = parseTranscriptLines(lines);
+    expect(meta.polling_loop_detected).toBe(true);
+    expect(meta.polling_streak_max).toBe(1);
+    expect(meta.polling_sequence_count).toBe(3);
+    expect(meta.polling_wasted_tokens).toBe((50000 + 100) + (52000 + 100) + (54000 + 100));
+  });
 });

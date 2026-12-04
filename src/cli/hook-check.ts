@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { mkdir, open, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import {
   evaluateSessionLifecycle,
@@ -82,39 +83,57 @@ function isUserLine(parsed: Record<string, unknown>): boolean {
 export async function findLatestTranscriptPath(
   brainDir?: string | null,
 ): Promise<string | null> {
-  const resolvedDir = brainDir !== undefined ? brainDir : getAgyBrainDir();
-  if (!resolvedDir) {
-    return null;
-  }
-  let entries;
-  try {
-    entries = await readdir(resolvedDir, { withFileTypes: true });
-  } catch {
-    return null;
+  const dirsToScan: string[] = [];
+  if (brainDir !== undefined) {
+    if (!brainDir) {
+      return null;
+    }
+    dirsToScan.push(brainDir);
+  } else {
+    const primaryDir = getAgyBrainDir();
+    if (!primaryDir) {
+      return null;
+    }
+    dirsToScan.push(primaryDir);
+    if (!process.env.AGYCRAFT_BRAIN_DIR?.trim()) {
+      const desktopBrainDir = join(homedir(), ".gemini", "antigravity", "brain");
+      if (desktopBrainDir !== primaryDir) {
+        dirsToScan.push(desktopBrainDir);
+      }
+    }
   }
 
   let latestPath: string | null = null;
   let latestMtimeMs = -1;
 
-  for (const entry of entries) {
-    if (!entry.isDirectory()) {
+  for (const dir of dirsToScan) {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
       continue;
     }
-    const candidate = join(
-      resolvedDir,
-      entry.name,
-      ".system_generated",
-      "logs",
-      "transcript.jsonl",
-    );
-    try {
-      const s = await stat(candidate);
-      if (s.isFile() && s.mtimeMs > latestMtimeMs) {
-        latestMtimeMs = s.mtimeMs;
-        latestPath = candidate;
+
+    for (const entry of entries) {
+      if (!entry.isDirectory()) {
+        continue;
       }
-    } catch {
-      // Ignore missing transcript
+      const candidate = join(
+        dir,
+        entry.name,
+        ".system_generated",
+        "logs",
+        "transcript.jsonl",
+      );
+      try {
+        const s = await stat(candidate);
+        if (s.isFile() && s.mtimeMs > latestMtimeMs) {
+          latestMtimeMs = s.mtimeMs;
+          latestPath = candidate;
+        }
+      } catch {
+        // Ignore missing transcript
+      }
     }
   }
 

@@ -38,6 +38,14 @@ export interface TranscriptStructuralMeta {
   redundant_read_file_pct?: number;
   polling_dup_count?: number;
   polling_dup_rate_pct?: number;
+  polling_loop_detected?: boolean;
+  polling_sequence_count?: number;
+  polling_streak_max?: number;
+  polling_tools?: string[];
+  polling_wasted_tokens?: number;
+  polling_peak_context_tokens?: number;
+  polling_waste_pct?: number;
+  session_total_tokens?: number;
   peak_input_tokens?: number;
   latest_input_tokens?: number;
 }
@@ -51,6 +59,48 @@ const WRITE_EDIT_TOOLS = new Set([
   "multi_replace_file_content",
   "mcp_agy-fast_fast_apply_edits",
 ]);
+const ACTION_POLLING_TOOLS = new Set(["manage_task", "manage_subagents"]);
+const POLLING_ACTIONS = new Set(["status", "list"]);
+const ALWAYS_POLLING_TOOLS = new Set([
+  "read_board",
+  "list_tasks",
+  "get_task_status",
+  "check_task_status",
+  "command_status",
+]);
+
+function unwrapStringArg(raw: unknown): string {
+  if (typeof raw !== "string") {
+    return "";
+  }
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === "string") {
+        return parsed.trim();
+      }
+    } catch {
+      return trimmed.slice(1, -1).trim();
+    }
+  }
+  return trimmed;
+}
+
+function isPollingToolCall(toolName: string, parsedArgs: unknown): boolean {
+  if (ALWAYS_POLLING_TOOLS.has(toolName)) {
+    return true;
+  }
+  if (ACTION_POLLING_TOOLS.has(toolName)) {
+    if (!parsedArgs || typeof parsedArgs !== "object" || Array.isArray(parsedArgs)) {
+      return false;
+    }
+    const obj = parsedArgs as Record<string, unknown>;
+    const action = unwrapStringArg(obj.Action ?? obj.action).toLowerCase();
+    return POLLING_ACTIONS.has(action);
+  }
+  return false;
+}
 
 function hashOpaqueValue(raw: string): string {
   return createHash("sha256").update(raw).digest("hex");
@@ -171,8 +221,22 @@ export function parseTranscriptLines(
   let pollingDupCount = 0;
   let peakInputTokens = 0;
   let latestInputTokens = 0;
+  let sessionTotalTokens = 0;
+  let pendingPollingReset = false;
 
-  const trackToolRedundancy = (toolName: string, rawArgs: unknown): void => {
+  interface ToolTurnEvent {
+    isPolling: boolean;
+    pollingTools: string[];
+    stepTotalInput: number;
+    stepTokens: number;
+    resetStreakBefore: boolean;
+  }
+  const toolTurnEvents: ToolTurnEvent[] = [];
+
+  const trackToolRedundancy = (
+    toolName: string,
+    rawArgs: unknown,
+  ): { isPollingPrimitive: boolean } => {
     const parsedArgs = parseMaybeJsonArgs(rawArgs);
     const sigHash = hashOpaqueValue(`${toolName}\0${stableSerialize(parsedArgs)}`);
     if (seenToolCallHashes.has(sigHash)) {
@@ -204,6 +268,8 @@ export function parseTranscriptLines(
         seenReadFileHashes.delete(hashOpaqueValue(p));
       }
     }
+
+    return { isPollingPrimitive: isPollingToolCall(toolName, parsedArgs) };
   };
 
   for (const line of lines) {
@@ -248,7 +314,14 @@ export function parseTranscriptLines(
       usageObj.cache_read_tokens,
       usageObj.cached_content_token_count,
     );
+    const stepOutput = firstNonNegInt(
+      parsed.output_tokens,
+      usageObj.output_tokens,
+      usageObj.completion_tokens,
+    );
     const stepTotalInput = stepInput + stepCacheRead;
+    const stepTokens = stepTotalInput + stepOutput;
+    sessionTotalTokens += stepTokens;
     if (stepTotalInput > 0) {
       latestInputTokens = stepTotalInput;
       if (stepTotalInput > peakInputTokens) {
@@ -263,9 +336,10 @@ export function parseTranscriptLines(
       source === "USER_EXPLICIT"
     ) {
       userTurns += 1;
-      // Human intervention resets autonomous failure streak
+      // Human intervention resets autonomous failure streak & polling streak
       currentStreak = 0;
       currentStreakTool = null;
+      pendingPollingReset = true;
     } else if (
       role === "assistant" ||
       role === "model" ||
@@ -275,18 +349,25 @@ export function parseTranscriptLines(
       assistantTurns += 1;
     }
 
+    let turnHasToolCalls = false;
+    const turnPollingTools: string[] = [];
+
     if (Array.isArray(parsed.tool_calls)) {
       toolCallCount += parsed.tool_calls.length;
       for (const tc of parsed.tool_calls) {
         if (!tc || typeof tc !== "object") {
           continue;
         }
+        turnHasToolCalls = true;
         const tcObj = tc as Record<string, unknown>;
         const toolName = sanitizeToolCategory(tcObj.tool_name ?? tcObj.name);
-        trackToolRedundancy(
+        const { isPollingPrimitive } = trackToolRedundancy(
           toolName,
           tcObj.arguments ?? tcObj.args ?? tcObj.input ?? tcObj.params,
         );
+        if (isPollingPrimitive) {
+          turnPollingTools.push(toolName);
+        }
         const failed =
           tcObj.is_error === true ||
           tcObj.status === "error" ||
@@ -310,7 +391,11 @@ export function parseTranscriptLines(
         }
       }
     } else if (typeof parsed.tool_calls === "number" && Number.isFinite(parsed.tool_calls)) {
-      toolCallCount += Math.max(0, Math.floor(parsed.tool_calls));
+      const n = Math.max(0, Math.floor(parsed.tool_calls));
+      toolCallCount += n;
+      if (n > 0) {
+        turnHasToolCalls = true;
+      }
     }
 
     const isToolEvent =
@@ -320,12 +405,16 @@ export function parseTranscriptLines(
       Boolean(parsed.tool_name);
 
     if (isToolEvent) {
+      turnHasToolCalls = true;
       toolCallCount += 1;
       const toolName = sanitizeToolCategory(parsed.tool_name ?? parsed.name);
-      trackToolRedundancy(
+      const { isPollingPrimitive } = trackToolRedundancy(
         toolName,
         parsed.arguments ?? parsed.args ?? parsed.input ?? parsed.params,
       );
+      if (isPollingPrimitive) {
+        turnPollingTools.push(toolName);
+      }
       const failed =
         parsed.is_error === true ||
         parsed.status === "error" ||
@@ -349,7 +438,101 @@ export function parseTranscriptLines(
         currentStreakTool = null;
       }
     }
+
+    if (turnHasToolCalls) {
+      toolTurnEvents.push({
+        isPolling: turnPollingTools.length > 0,
+        pollingTools: turnPollingTools,
+        stepTotalInput,
+        stepTokens,
+        resetStreakBefore: pendingPollingReset,
+      });
+      pendingPollingReset = false;
+    }
   }
+
+  // Detect consecutive (>= 2) or sliding-window (>= 3 within 5 tool-bearing turns) polling_loop
+  const inPollingSequence = new Array<boolean>(toolTurnEvents.length).fill(false);
+  let currentPollingStreak = 0;
+  let pollingStreakMax = 0;
+  let streakStartIdx = 0;
+
+  for (let i = 0; i < toolTurnEvents.length; i++) {
+    const ev = toolTurnEvents[i];
+    if (!ev) {
+      continue;
+    }
+    if (ev.resetStreakBefore) {
+      currentPollingStreak = 0;
+    }
+    if (ev.isPolling) {
+      if (currentPollingStreak === 0) {
+        streakStartIdx = i;
+      }
+      currentPollingStreak += 1;
+      if (currentPollingStreak > pollingStreakMax) {
+        pollingStreakMax = currentPollingStreak;
+      }
+      if (currentPollingStreak >= 2) {
+        for (let k = streakStartIdx; k <= i; k++) {
+          inPollingSequence[k] = true;
+        }
+      }
+    } else {
+      currentPollingStreak = 0;
+    }
+  }
+
+  // Sliding window of 5 tool-bearing turns: >= 3 polling turns (without human reset inside window)
+  const WINDOW_SIZE = 5;
+  for (let i = 0; i < toolTurnEvents.length; i++) {
+    const winStart = Math.max(0, i - WINDOW_SIZE + 1);
+    const pollingIndices: number[] = [];
+    for (let k = winStart; k <= i; k++) {
+      const winEv = toolTurnEvents[k];
+      if (!winEv) {
+        continue;
+      }
+      if (k > winStart && winEv.resetStreakBefore) {
+        pollingIndices.length = 0;
+      }
+      if (winEv.isPolling) {
+        pollingIndices.push(k);
+      }
+    }
+    if (pollingIndices.length >= 3) {
+      for (const idx of pollingIndices) {
+        inPollingSequence[idx] = true;
+      }
+    }
+  }
+
+  let pollingSequenceCount = 0;
+  let pollingWastedTokens = 0;
+  let pollingPeakContextTokens = 0;
+  const pollingToolSet = new Set<string>();
+  for (let i = 0; i < toolTurnEvents.length; i++) {
+    if (!inPollingSequence[i]) {
+      continue;
+    }
+    const ev = toolTurnEvents[i];
+    if (!ev) {
+      continue;
+    }
+    pollingSequenceCount += 1;
+    pollingWastedTokens += ev.stepTokens;
+    if (ev.stepTotalInput > pollingPeakContextTokens) {
+      pollingPeakContextTokens = ev.stepTotalInput;
+    }
+    for (const t of ev.pollingTools) {
+      pollingToolSet.add(t);
+    }
+  }
+  const pollingLoopDetected = pollingSequenceCount >= 2;
+  const pollingWastePct =
+    sessionTotalTokens > 0 && pollingWastedTokens > 0
+      ? Math.round((pollingWastedTokens / sessionTotalTokens) * 1000) / 10
+      : 0;
 
   return {
     total_steps: totalSteps,
@@ -372,6 +555,14 @@ export function parseTranscriptLines(
       toolCallCount > 0
         ? Math.round((pollingDupCount / toolCallCount) * 1000) / 10
         : 0,
+    polling_loop_detected: pollingLoopDetected,
+    polling_sequence_count: pollingSequenceCount,
+    polling_streak_max: pollingStreakMax,
+    polling_tools: [...pollingToolSet].sort(),
+    polling_wasted_tokens: pollingWastedTokens,
+    polling_peak_context_tokens: pollingPeakContextTokens,
+    polling_waste_pct: pollingWastePct,
+    session_total_tokens: sessionTotalTokens,
     peak_input_tokens: peakInputTokens,
     latest_input_tokens: latestInputTokens,
   };
@@ -393,6 +584,14 @@ export function emptyTranscriptMeta(): TranscriptStructuralMeta {
     redundant_read_file_pct: 0,
     polling_dup_count: 0,
     polling_dup_rate_pct: 0,
+    polling_loop_detected: false,
+    polling_sequence_count: 0,
+    polling_streak_max: 0,
+    polling_tools: [],
+    polling_wasted_tokens: 0,
+    polling_peak_context_tokens: 0,
+    polling_waste_pct: 0,
+    session_total_tokens: 0,
     peak_input_tokens: 0,
     latest_input_tokens: 0,
   };

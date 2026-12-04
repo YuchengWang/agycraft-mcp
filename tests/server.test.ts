@@ -725,4 +725,91 @@ describe("MCP Server (5 tools end-to-end)", () => {
     const aliasJson = JSON.parse((aliasRes.content as Array<{ text: string }>)[0]!.text);
     expect((aliasJson.models as Array<{ id: string }>).some((m) => m.id === "gemini-3.5-flash-lite")).toBe(true);
   });
+
+  it("auto-detects latest transcript.jsonl in get_saving_recommendations and exposes polling_waste_summary in analyze_token_usage", async () => {
+    const isoDir = await mkdtemp(join(tmpdir(), "agycraft-srv-poll-"));
+    try {
+      const brainDir = join(isoDir, "brain");
+      const sessDir = join(brainDir, "poll-sess-1", ".system_generated", "logs");
+      await mkdir(sessDir, { recursive: true });
+      const nowIso = new Date(Date.now() - 5 * 60_000).toISOString();
+      const lines = [
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          timestamp: nowIso,
+          model: "gemini-4-hydrogen",
+          input_tokens: 3000,
+          cache_read_tokens: 135000,
+          output_tokens: 100,
+          tool_calls: [{ name: "manage_task", args: { Action: "status", TaskId: "t1" } }],
+        }),
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          timestamp: nowIso,
+          model: "gemini-4-hydrogen",
+          input_tokens: 3100,
+          cache_read_tokens: 136000,
+          output_tokens: 120,
+          tool_calls: [{ name: "manage_task", args: { Action: "status", TaskId: "t2" } }],
+        }),
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          timestamp: nowIso,
+          model: "gemini-4-hydrogen",
+          input_tokens: 3200,
+          cache_read_tokens: 137000,
+          output_tokens: 90,
+          tool_calls: [{ name: "manage_task", args: { Action: "list", TaskId: "t3" } }],
+        }),
+      ];
+      await writeFile(join(sessDir, "transcript.jsonl"), lines.join("\n"), "utf8");
+
+      const pollServer = createAgycraftServer({
+        snapshotClient: new SnapshotClient({ cacheDir: join(isoDir, "cache") }),
+        usageLogPath: join(isoDir, "usage.jsonl"),
+        geminiOtelPath: join(isoDir, "telemetry.jsonl"),
+        brainDir,
+        historyPath: null,
+        cliLogDir: null,
+        saltPath: join(isoDir, ".salt"),
+        rollupsDir: join(isoDir, "rollups"),
+        readonly: false,
+      });
+
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      const c = new Client({ name: "poll-test-client", version: "0.1.0" });
+      await Promise.all([pollServer.connect(st), c.connect(ct)]);
+
+      // Without explicit transcript_path, get_saving_recommendations auto-detects latest transcript
+      const recRes = await c.callTool({
+        name: "get_saving_recommendations",
+        arguments: { window: "24h", scope: "global" },
+      });
+      const recJson = JSON.parse((recRes.content as Array<{ text: string }>)[0]!.text);
+      expect(recJson.transcript_structure?.polling_loop_detected).toBe(true);
+      const pollRec = (recJson.recommendations as Array<{ category: string; severity: string }>).find(
+        (r) => r.category === "polling_loop",
+      );
+      expect(pollRec).toBeDefined();
+      expect(pollRec?.severity).toBe("high");
+
+      // analyze_token_usage exposes polling_waste_summary
+      const usageRes = await c.callTool({
+        name: "analyze_token_usage",
+        arguments: { window: "24h", product: "all", scope: "global" },
+      });
+      const usageJson = JSON.parse((usageRes.content as Array<{ text: string }>)[0]!.text);
+      expect(usageJson.polling_waste_summary).toMatchObject({
+        polling_loop_detected: true,
+        polling_sequence_count: 3,
+        polling_streak_max: 3,
+        polling_tools: ["manage_task"],
+      });
+      expect(usageJson.polling_waste_summary.polling_wasted_tokens).toBeGreaterThan(400_000);
+
+      await c.close();
+    } finally {
+      await rm(isoDir, { recursive: true, force: true });
+    }
+  });
 });

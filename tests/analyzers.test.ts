@@ -1082,4 +1082,60 @@ describe("Analyzers", () => {
     expect(redRec?.evidence).toContain("6 unedited file re-reads");
     expect(redRec?.evidence).toContain("6 exact-duplicate polling/tool calls");
   });
+
+  it("flags polling_loop as high severity at >=100K context with USD estimate and Reactive Wakeup prescription", () => {
+    const nowMs = Date.now();
+    const records: UsageRecord[] = [
+      {
+        ts: new Date(nowMs - 60_000).toISOString(),
+        provider: "antigravity",
+        product: "agy",
+        session_id: "sess-poll",
+        model: "gemini-4-hydrogen",
+        input_tokens: 10_000,
+        cache_read_tokens: 125_000,
+        output_tokens: 500,
+        thinking_tokens: 0,
+        tool_calls: 1,
+        turn_index: 1,
+        project_hash: null,
+        auth_mode: "google_oauth",
+      },
+    ];
+
+    const report = analyzeAntipatterns(records, {
+      window: "24h",
+      nowMs,
+      transcriptMeta: {
+        total_steps: 150,
+        user_turns: 3,
+        assistant_turns: 70,
+        tool_call_count: 100,
+        tool_error_count: 0,
+        max_consecutive_tool_failures: 0,
+        consecutive_failure_tool_type: null,
+        has_compact_event: false,
+        steps_since_last_compact: 150,
+        loop_detected: false,
+        polling_dup_count: 5,
+        polling_dup_rate_pct: 5, // < 15% global ratio (would have been missed by 4b)
+        polling_loop_detected: true,
+        polling_sequence_count: 6,
+        polling_streak_max: 6,
+        polling_tools: ["manage_task"],
+        polling_wasted_tokens: 827_000,
+        polling_peak_context_tokens: 138_000,
+        polling_waste_pct: 15.2,
+      },
+    });
+
+    const pollRec = report.recommendations.find((r) => r.category === "polling_loop");
+    expect(pollRec).toBeDefined();
+    expect(pollRec?.severity).toBe("high");
+    expect(pollRec?.polling_wasted_tokens).toBe(827_000);
+    expect(pollRec?.estimated_wasted_usd).toBeGreaterThan(0);
+    expect(pollRec?.evidence).toContain("827,000 tokens");
+    expect(pollRec?.action).toContain("NotificationTimeoutSeconds");
+    expect(pollRec?.action).toContain("PreToolUse");
+  });
 });

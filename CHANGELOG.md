@@ -5,6 +5,14 @@ All notable changes to `agycraft-mcp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.4] - 2026-12-04
+
+### Added
+
+- **Consecutive & Sliding-Window `polling_loop` Detection**: Upgraded `collectTranscriptMeta` and `antipatterns` to detect consecutive and sliding-window polling sequences (preventing false negatives in long sessions where polling falls below the 15% overall share threshold).
+- **Context-Depth Weighted Waste Quantification**: Quantified `polling_wasted_tokens` and `estimated_wasted_usd` weighted by context depth, triggering `high` severity alerts when polling occurs at `>= 100K` context tokens.
+- **Structured Prescriptions & Cross-Client Transcript Discovery**: Enhanced `get_saving_recommendations` with structured `polling_loop` prescriptions and automatic `transcript.jsonl` discovery across both `antigravity` and `antigravity-cli`.
+
 ## [0.2.3] - 2026-12-02
 
 ### Added
