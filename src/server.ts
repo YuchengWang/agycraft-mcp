@@ -228,7 +228,7 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
 
   const server = new McpServer({
     name: "agycraft-mcp",
-    version: "0.2.4",
+    version: "0.2.5",
   });
 
   // 1. analyze_token_usage
