@@ -148,7 +148,7 @@
         "thinking_guidance": "Billed in real USD/Credit at actual Vertex AI output token rates (no 5h/7d bucket); enable High Thinking only for complex multi-file reasoning.",
         "kv_cache_guidance": "Keeping the prefix stable triggers implicit KV Cache (10% rate discount; requires >=4,096 base tokens + >=2,050 new tokens per turn), directly lowering your USD bill.",
         "throttling_guidance": "Burst 429s stem from project-level regional RPM/TPM limits or DSQ congestion; set GOOGLE_CLOUD_LOCATION=global, spread concurrency, or request a regional quota increase.",
-        "background_spend_guidance": "Background monitoring (MODEL_TIER_FLASH_LITE) and frequent CHECKPOINT calls incur real PAYG billing on Vertex AI; avoid idle polling.",
+        "background_spend_guidance": "Background calls originate primarily from built-in agy Sonar embedded monitoring (externalMonitorConfigManager) and session CHECKPOINT mechanisms (gemini-3.5-flash-lite / MODEL_TIER_FLASH_LITE), not external malicious processes or runaway scripts; extra cost only accrues when idling long-lived sessions on gcp_vertex_adc PAYG. Exit idle sessions or isolate auth channels.",
         "model_routing_guidance": "Orchestrator routing (Neon for planning -> Hydrogen/Flash for execution) directly reduces real USD/Credit spend per request.",
         "isolation_commands": [
           "unset GEMINI_API_KEY GOOGLE_API_KEY",
@@ -158,7 +158,7 @@
         "thinking_guidance_zh": "按 Vertex AI 实际输出单价实时扣除美元/Credit（无 5h/7d 桶），仅在复杂多文件推理时开启 High Thinking。",
         "kv_cache_guidance_zh": "保持前缀稳定可触发隐式 KV Cache（10% 费率省钱效应，需满足 >=4,096 base tokens + 每轮 >=2,050 new tokens），直接降低真实美元账单。",
         "throttling_guidance_zh": "突发 429 源于项目级区域 RPM/TPM 或 DSQ 拥堵；建议设置 GOOGLE_CLOUD_LOCATION=global、分散并发或申请提升区域配额。",
-        "background_spend_guidance_zh": "后台监控（MODEL_TIER_FLASH_LITE）与高频 CHECKPOINT 在 Vertex AI 下均会产生真实按量计费，请避免无意义空转。",
+        "background_spend_guidance_zh": "检测到的后台调用主要来自 agy 内置 Sonar 嵌入式监控（externalMonitorConfigManager）与会话 CHECKPOINT（配合 gemini-3.5-flash-lite / MODEL_TIER_FLASH_LITE）等 CLI 内部机制，并非外部恶意进程或独立死循环脚本；仅在 gcp_vertex_adc 按量通道且长驻空转时产生额外费用，建议空闲期退出长驻会话或隔离认证通道。",
         "model_routing_guidance_zh": "Orchestrator 路由（Neon 规划 → Hydrogen/Flash 执行）可直接降低单次请求真实美元/Credit 支出。"
       },
       "display_name_zh": "GCP Vertex AI（ADC / 服务账号）"

@@ -629,19 +629,33 @@ export function analyzeAntipatterns(
     const bgRecords = filtered.filter((r) => r.data_quality === "estimated_from_cli_log");
     const bgTokens = bgRecords.reduce((s, r) => s + r.input_tokens + r.output_tokens, 0);
     if (bgRecords.length >= 3 || bgTokens >= 10_000) {
+      const channelName =
+        locale === "zh"
+          ? activeChannelForPolicy.definition.display_name_zh ??
+            activeChannelForPolicy.definition.display_name
+          : activeChannelForPolicy.definition.display_name;
+      const defaultAction =
+        locale === "zh"
+          ? "检测到的后台轻量调用主要来自 agy 内置 Sonar 嵌入式监控（externalMonitorConfigManager）与会话 CHECKPOINT（配合 gemini-3.5-flash-lite / MODEL_TIER_FLASH_LITE）等 CLI 内部机制，并非外部恶意进程或独立死循环脚本；仅在 gcp_vertex_adc 按量通道且长驻空转时产生额外费用，建议空闲期退出长驻会话或隔离认证通道。"
+          : "Detected background monitor/checkpoint calls originate primarily from built-in agy Sonar embedded monitoring (externalMonitorConfigManager) and session CHECKPOINT mechanisms (gemini-3.5-flash-lite / MODEL_TIER_FLASH_LITE), not external malicious processes or independent infinite-loop scripts. Extra cost only accrues when idling long-lived sessions on PAYG channels (e.g. gcp_vertex_adc); exit idle sessions or isolate auth channels.";
       recs.push({
         id: "background_spend_warning",
         severity: "medium",
         category: "background_spend_warning",
-        title: `Background monitor / checkpoint calls billed on ${activeChannelForPolicy.definition.display_name}`,
-        evidence: `Detected ${bgRecords.length} estimated background CLI monitor call(s) (${bgTokens.toLocaleString()} tokens) on a pay-as-you-go/metered channel.`,
+        title:
+          locale === "zh"
+            ? `${channelName} 上的 CLI 内置 Sonar / CHECKPOINT 后台调用计费提醒`
+            : `Built-in CLI Sonar / CHECKPOINT background calls billed on ${channelName}`,
+        evidence:
+          locale === "zh"
+            ? `检测到 ${bgRecords.length} 次估算后台 CLI 调用（共 ${bgTokens.toLocaleString()} tokens），主要来自 agy 内置 Sonar 嵌入式监控（externalMonitorConfigManager）与会话 CHECKPOINT（配合 gemini-3.5-flash-lite / MODEL_TIER_FLASH_LITE）等 CLI 内部机制，并非外部恶意进程或独立死循环脚本；仅在 gcp_vertex_adc 等按量通道且长驻空转时才产生额外费用。`
+            : `Detected ${bgRecords.length} estimated background CLI call(s) (${bgTokens.toLocaleString()} tokens) on a pay-as-you-go/metered channel. These calls originate primarily from built-in agy Sonar embedded monitoring (externalMonitorConfigManager) and session CHECKPOINT mechanisms (gemini-3.5-flash-lite / MODEL_TIER_FLASH_LITE), not external malicious processes or independent infinite-loop scripts; extra cost only occurs when idling long-lived sessions on PAYG channels such as gcp_vertex_adc.`,
         action:
           getLocalizedBehavior(
             activeChannelForPolicy.definition.recommended_behaviors,
             "background_spend_guidance",
             locale,
-          ) ??
-          "Background lightweight calls incur real metered usage on this channel; avoid idle polling loops.",
+          ) ?? defaultAction,
         estimated_savings_pct: "10–25% background spend",
       });
     }

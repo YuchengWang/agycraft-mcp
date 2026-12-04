@@ -17,6 +17,7 @@ import {
 import { detectAuthContext } from "../src/collectors/auth-detector.js";
 import {
   collectCliLogSignals,
+  extractCliLogTimestampMs,
   resolveAuthModeFromCliLogs,
 } from "../src/collectors/cli-log.js";
 import {
@@ -731,5 +732,57 @@ describe("Collectors", () => {
     expect(meta.polling_streak_max).toBe(1);
     expect(meta.polling_sequence_count).toBe(3);
     expect(meta.polling_wasted_tokens).toBe((50000 + 100) + (52000 + 100) + (54000 + 100));
+  });
+
+  it("extractCliLogTimestampMs prioritizes glog prefix, handles +0800 CST, local time without Z, and year rollover", () => {
+    // 1. glog prefix takes precedence over body timestamps like "new expiry=..."
+    const glogLine =
+      "I1204 08:15:30.123456 12345 oauth.go:99] refreshed token, new expiry=2026-12-04T09:15:30+08:00";
+    const expectedGlog = new Date(2026, 11, 4, 8, 15, 30, 123).getTime();
+    expect(extractCliLogTimestampMs(glogLine, 2026, expectedGlog + 60_000)).toBe(expectedGlog);
+
+    // 2. Year rollover: Dec 31 line inside a Jan 1 reference/fallbackYear rolls back to previous year
+    const jan1Ref = new Date(2027, 0, 1, 0, 5, 0, 0).getTime();
+    const rolloverLine = "I1231 23:58:10.500 999 main.go:1] closing session";
+    expect(extractCliLogTimestampMs(rolloverLine, 2027, jan1Ref)).toBe(
+      new Date(2026, 11, 31, 23, 58, 10, 500).getTime(),
+    );
+
+    // 3. Explicit offset like +0800 CST is preserved
+    const cstLine = "2026-12-04 14:20:05.250 +0800 CST INFO llm_monitor.go: Calling LLM";
+    expect(extractCliLogTimestampMs(cstLine)).toBe(Date.parse("2026-12-04T14:20:05.250+08:00"));
+
+    // 4. Date/time without explicit offset is parsed as local time (not forced to UTC 'Z')
+    const naiveLine = "2026/12/04 14:20:05.5 INFO http_helpers: request done";
+    expect(extractCliLogTimestampMs(naiveLine)).toBe(
+      new Date(2026, 11, 4, 14, 20, 5, 500).getTime(),
+    );
+  });
+
+  it("collectCliLogSignals derives fallbackYear from cli-YYYYMMDD filename for glog lines", async () => {
+    const logDir = join(tempDir, "cli-logs-glog");
+    await mkdir(logDir, { recursive: true });
+    const nowMs = new Date(2025, 11, 4, 12, 0, 0, 0).getTime();
+
+    await writeFile(
+      join(logDir, "cli-20251204.log"),
+      [
+        "I1204 09:00:00.000 100 auth.go:1] applyAuthResult: authMethod=gcp",
+        "I1204 09:01:00.000 100 llm_monitor.go:2] Trajectory formatted, length: 400",
+        "I1204 09:01:01.000 100 llm_monitor.go:3] Calling LLM (model: MODEL_TIER_FLASH_LITE)",
+        "I1204 09:01:02.000 100 llm_monitor.go:4] LLM response received, length: 100",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const signals = await collectCliLogSignals({
+      cliLogDir: logDir,
+      saltPath: join(tempDir, ".salt"),
+      nowMs,
+    });
+
+    expect(signals.backgroundRecords).toHaveLength(1);
+    const recTs = Date.parse(signals.backgroundRecords[0]!.ts);
+    expect(recTs).toBe(new Date(2025, 11, 4, 9, 1, 0, 0).getTime());
   });
 });

@@ -50,10 +50,79 @@ function resolveCliLogDir(explicit: string | null | undefined): string | null {
   return getAgyCliLogDir();
 }
 
-export function extractCliLogTimestampMs(line: string): number | null {
-  // 1. ISO-8601 timestamp (e.g. 2026-12-01T12:34:56.789Z or 2026-12-01T12:34:56+08:00)
+function buildLocalTimestampMs(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+  ms = 0,
+): number | null {
+  const date = new Date(year, month - 1, day, hour, minute, second, ms);
+  const ts = date.getTime();
+  if (
+    Number.isNaN(ts) ||
+    date.getFullYear() !== year ||
+    date.getMonth() !== month - 1 ||
+    date.getDate() !== day ||
+    date.getHours() !== hour ||
+    date.getMinutes() !== minute ||
+    date.getSeconds() !== second
+  ) {
+    return null;
+  }
+  return ts;
+}
+
+function parseFractionalMs(frac: string | undefined): number {
+  if (!frac) {
+    return 0;
+  }
+  return Number(frac.slice(0, 3).padEnd(3, "0"));
+}
+
+export function extractCliLogTimestampMs(
+  line: string,
+  fallbackYear?: number,
+  referenceMs?: number,
+): number | null {
+  // 1. Highest priority: glog line prefix (e.g. I1204 12:34:56.789012 ...), taking precedence over body timestamps like "new expiry=..."
+  const glogMatch = line.match(
+    /^[IWEF](\d{2})(\d{2})\s+(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?/,
+  );
+  if (glogMatch) {
+    const baseYear = fallbackYear ?? new Date(referenceMs ?? Date.now()).getFullYear();
+    const month = Number(glogMatch[1]);
+    const day = Number(glogMatch[2]);
+    const hour = Number(glogMatch[3]);
+    const minute = Number(glogMatch[4]);
+    const second = Number(glogMatch[5]);
+    const ms = parseFractionalMs(glogMatch[6]);
+
+    const candidate = buildLocalTimestampMs(baseYear, month, day, hour, minute, second, ms);
+    if (candidate !== null) {
+      if (referenceMs !== undefined && candidate > referenceMs + 86_400_000) {
+        const prevYearCandidate = buildLocalTimestampMs(
+          baseYear - 1,
+          month,
+          day,
+          hour,
+          minute,
+          second,
+          ms,
+        );
+        if (prevYearCandidate !== null) {
+          return prevYearCandidate;
+        }
+      }
+      return candidate;
+    }
+  }
+
+  // 2. ISO-8601 timestamp with explicit timezone offset (e.g. 2026-12-01T12:34:56.789Z or 2026-12-01T12:34:56+08:00)
   const isoMatch = line.match(
-    /\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\b/,
+    /\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))\b/,
   );
   if (isoMatch?.[1]) {
     const parsed = Date.parse(isoMatch[1]);
@@ -62,15 +131,42 @@ export function extractCliLogTimestampMs(line: string): number | null {
     }
   }
 
-  // 2. Standard Go / CLI log prefix: 2026/12/01 12:34:56 or 2026-12-01 12:34:56(.123)
+  // 3. YYYY-MM-DD[T ]HH:MM:SS(.fff) (including '/'), preserving explicit offset or parsing as local time
   const dateTimeMatch = line.match(
-    /\b(\d{4})[/-](\d{2})[/-](\d{2})\s+(\d{2}:\d{2}:\d{2}(?:\.\d+)?)\b/,
+    /\b(\d{4})[/-](\d{2})[/-](\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:\s*(Z|[+-]\d{2}:?\d{2}))?/,
   );
   if (dateTimeMatch) {
-    const normalized = `${dateTimeMatch[1]}-${dateTimeMatch[2]}-${dateTimeMatch[3]}T${dateTimeMatch[4]}Z`;
-    const parsed = Date.parse(normalized);
-    if (!Number.isNaN(parsed)) {
-      return parsed;
+    const year = Number(dateTimeMatch[1]);
+    const month = Number(dateTimeMatch[2]);
+    const day = Number(dateTimeMatch[3]);
+    const hour = Number(dateTimeMatch[4]);
+    const minute = Number(dateTimeMatch[5]);
+    const second = Number(dateTimeMatch[6]);
+    const frac = dateTimeMatch[7];
+    const tz = dateTimeMatch[8];
+
+    if (tz) {
+      const normalizedTz =
+        tz === "Z" || tz.includes(":") ? tz : `${tz.slice(0, 3)}:${tz.slice(3)}`;
+      const fracPart = frac ? `.${frac.slice(0, 3).padEnd(3, "0")}` : "";
+      const normalized = `${dateTimeMatch[1]}-${dateTimeMatch[2]}-${dateTimeMatch[3]}T${dateTimeMatch[4]}:${dateTimeMatch[5]}:${dateTimeMatch[6]}${fracPart}${normalizedTz}`;
+      const parsed = Date.parse(normalized);
+      if (!Number.isNaN(parsed)) {
+        return parsed;
+      }
+    } else {
+      const localTs = buildLocalTimestampMs(
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        parseFractionalMs(frac),
+      );
+      if (localTs !== null) {
+        return localTs;
+      }
     }
   }
 
@@ -191,6 +287,11 @@ export async function collectCliLogSignals(
     }
     filesScanned += 1;
 
+    const fileDateMatch = fileName.match(/^cli-(\d{4})(\d{2})(\d{2})/i);
+    const fallbackYear = fileDateMatch?.[1]
+      ? Number(fileDateMatch[1])
+      : new Date(st.mtimeMs).getFullYear();
+
     let lastLineTsMs = st.mtimeMs;
     let pendingTsMs: number | null = null;
     let pendingInputChars = 0;
@@ -202,7 +303,7 @@ export async function collectCliLogSignals(
         continue;
       }
 
-      const lineTs = extractCliLogTimestampMs(line);
+      const lineTs = extractCliLogTimestampMs(line, fallbackYear, st.mtimeMs);
       if (lineTs !== null) {
         lastLineTsMs = lineTs;
       }

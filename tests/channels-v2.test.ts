@@ -218,7 +218,28 @@ describe("V2 Extensible Auth Channels & Isolated Diagnostics", () => {
     expect(oauthReport.recommendations.some((r) => r.category === "background_spend_warning")).toBe(false);
 
     expect(vertexReport.recommendations.some((r) => r.category === "burst_rpm_tpm_throttling")).toBe(true);
-    expect(vertexReport.recommendations.some((r) => r.category === "background_spend_warning")).toBe(true);
+    const bgRec = vertexReport.recommendations.find((r) => r.category === "background_spend_warning");
+    expect(bgRec).toBeDefined();
+    expect(bgRec!.title).toContain("Sonar");
+    expect(bgRec!.title).toContain("CHECKPOINT");
+    expect(bgRec!.evidence).toContain("externalMonitorConfigManager");
+    expect(bgRec!.evidence).toContain("MODEL_TIER_FLASH_LITE");
+    expect(bgRec!.evidence).toContain("gcp_vertex_adc");
+    expect(bgRec!.action).toContain("Sonar");
+    expect(bgRec!.action).toContain("CHECKPOINT");
+
+    const zhReport = analyzeAntipatterns(records, {
+      window: "24h",
+      authMode: "gcp_adc",
+      locale: "zh",
+      nowMs,
+    });
+    const zhBgRec = zhReport.recommendations.find((r) => r.category === "background_spend_warning");
+    expect(zhBgRec).toBeDefined();
+    expect(zhBgRec!.title).toContain("Sonar");
+    expect(zhBgRec!.evidence).toContain("并非外部恶意进程或独立死循环脚本");
+    expect(zhBgRec!.action).toContain("externalMonitorConfigManager");
+    expect(zhBgRec!.action).toContain("gcp_vertex_adc");
   });
 
   it("emits auth_mixed_isolation check in runDoctor when multiple channels coexist", async () => {
