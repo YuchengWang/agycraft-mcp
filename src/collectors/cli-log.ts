@@ -410,6 +410,7 @@ export async function collectCliLogSignals(
         project_hash: null,
         auth_mode: resolvedAuth,
         data_quality: "estimated_from_cli_log",
+        session_kind: "agy_monitor",
       },
       salt,
     );

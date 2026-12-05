@@ -31,7 +31,11 @@ export interface SavingRecommendation {
     | "low_kv_cache_efficiency"
     | "peak_window_misalignment"
     | "burst_rpm_tpm_throttling"
-    | "background_spend_warning";
+    | "background_spend_warning"
+    | "subagent_model_downgrade_opportunity"
+    | "subagent_model_routing_mismatch"
+    | "sonar_background_spend_spike"
+    | "subagent_context_bloat";
   title: string;
   evidence: string;
   action: string;
@@ -661,6 +665,9 @@ export function analyzeAntipatterns(
     }
   }
 
+  // 9. Subagent & Sonar fine-grained diagnostics (v0.3.0)
+  collectSubagentAndSonarRecommendations(filtered, options?.models ?? [], locale, recs);
+
   const hasTelemetry = filtered.some(
     (r) =>
       r.input_tokens > 0 ||
@@ -943,4 +950,215 @@ function buildExecutiveSummary(params: {
   );
   const top = sorted[0]!;
   return `${usagePart} Primary bottleneck: ${top.title} (${recommendations.length} issue(s) flagged). Top action: ${top.action}`;
+}
+
+const READONLY_SUBAGENT_ROLES = new Set(["research", "explorer", "auditor"]);
+const HEAVY_ROUTED_MODEL_RE =
+  /(tiered-high|tiered-xhigh|pro|ultra|opus|neon|carbon)/i;
+
+function collectSubagentAndSonarRecommendations(
+  filtered: UsageRecord[],
+  catalog: ModelEntry[],
+  locale: SupportedLocale,
+  recs: SavingRecommendation[],
+): void {
+  if (filtered.length === 0) return;
+
+  let totalUsd = 0;
+  let subagentUsd = 0;
+  let sonarUsd = 0;
+  let flashLiteUsd = 0;
+  let sonarRequests = 0;
+  let flashLiteRequests = 0;
+  let sonarTokens = 0;
+
+  const subagentSessions = new Set<string>();
+  const inheritSessions = new Set<string>();
+  const readonlyHeavySessions = new Set<string>();
+  const bloated150kSessions = new Set<string>();
+  const bloated200kSessions = new Set<string>();
+  let bloatedSubagentUsd = 0;
+  const mismatchSessions = new Set<string>();
+  const mismatchModels = new Set<string>();
+
+  for (const r of filtered) {
+    const cost = estimateTokenCosts(
+      {
+        model: r.model,
+        uncachedInputTokens: r.input_tokens,
+        cacheReadTokens: r.cache_read_tokens ?? 0,
+        outputTokens: r.output_tokens,
+      },
+      catalog,
+    );
+    const reqUsd = cost.inputUsd + cost.outputUsd;
+    totalUsd += reqUsd;
+
+    if (
+      r.session_kind === "agy_monitor" ||
+      r.data_quality === "estimated_from_cli_log"
+    ) {
+      const mLower = r.model.toLowerCase();
+      if (mLower.includes("flash-lite") || mLower.includes("flash_lite")) {
+        flashLiteRequests += 1;
+        flashLiteUsd += reqUsd;
+      } else {
+        sonarRequests += 1;
+        sonarTokens += r.input_tokens + r.output_tokens;
+        sonarUsd += reqUsd;
+      }
+      continue;
+    }
+
+    if (r.session_kind === "user_subagent") {
+      subagentUsd += reqUsd;
+      subagentSessions.add(r.session_hash);
+
+      if (
+        r.requested_model_tier === "inherit" ||
+        r.requested_model_tier === "omitted"
+      ) {
+        inheritSessions.add(r.session_hash);
+      }
+      if (
+        r.subagent_type &&
+        READONLY_SUBAGENT_ROLES.has(r.subagent_type) &&
+        (cost.pricing.tier === "high" ||
+          cost.pricing.tier === "very-high" ||
+          cost.pricing.tier === "very_high" ||
+          cost.pricing.tier === "medium")
+      ) {
+        readonlyHeavySessions.add(r.session_hash);
+      }
+      if (
+        r.requested_model_tier === "flash" &&
+        (HEAVY_ROUTED_MODEL_RE.test(r.model) ||
+          cost.pricing.tier === "high" ||
+          cost.pricing.tier === "very-high" ||
+          cost.pricing.tier === "very_high")
+      ) {
+        mismatchSessions.add(r.session_hash);
+        mismatchModels.add(r.model);
+      }
+
+      const reqInput = r.input_tokens + (r.cache_read_tokens ?? 0);
+      if (reqInput >= 150_000) {
+        bloated150kSessions.add(r.session_hash);
+        bloatedSubagentUsd += reqUsd;
+      }
+      if (reqInput >= 200_000) {
+        bloated200kSessions.add(r.session_hash);
+      }
+    }
+  }
+
+  // 9a. subagent_model_downgrade_opportunity
+  if (subagentSessions.size > 0 && totalUsd > 0) {
+    const subagentShare = subagentUsd / totalUsd;
+    const inheritShare = inheritSessions.size / subagentSessions.size;
+    if (subagentShare >= 0.25 && inheritShare >= 0.8) {
+      const subagentPct = Math.round(subagentShare * 1000) / 10;
+      const inheritPct = Math.round(inheritShare * 1000) / 10;
+      const roNote =
+        readonlyHeavySessions.size > 0
+          ? locale === "zh"
+            ? `其中包含 ${readonlyHeavySessions.size} 个只读调研子代理（research/explorer/auditor）仍在使用主力重型模型。`
+            : ` Includes ${readonlyHeavySessions.size} read-only subagent(s) (research/explorer/auditor) running on heavy models.`
+          : "";
+      recs.push({
+        id: "subagent_model_downgrade_opportunity",
+        severity: subagentShare >= 0.4 ? "high" : "medium",
+        category: "subagent_model_downgrade_opportunity",
+        title:
+          locale === "zh"
+            ? "Subagent 继承主模型占比过高，建议对只读调研角色降级"
+            : "Subagents inherit heavy parent model — downgrade read-only roles",
+        evidence:
+          locale === "zh"
+            ? `用户显式 Subagent（${subagentSessions.size} 个会话）占总成本 ${subagentPct}%（$${subagentUsd.toFixed(2)}），且 ${inheritPct}% 继承了主会话模型（inherit/omitted）。${roNote}`
+            : `Explicit user subagents (${subagentSessions.size} session(s)) account for ${subagentPct}% of total spend ($${subagentUsd.toFixed(2)}), with ${inheritPct}% inheriting the parent model (inherit/omitted).${roNote}`,
+        action:
+          locale === "zh"
+            ? "对 research/explorer/auditor 等只读调研子代理显式指定轻量化模型，并控制短命（<=5轮）Subagent 频繁冷启动。"
+            : "Explicitly route read-only subagents (research/explorer/auditor) to lightweight models and avoid frequent cold starts for short (<5 turn) subagent tasks.",
+        estimated_savings_pct: "30–50% subagent spend",
+        estimated_wasted_usd: Math.round(subagentUsd * 0.4 * 100) / 100,
+      });
+    }
+  }
+
+  // 9b. subagent_model_routing_mismatch
+  if (mismatchSessions.size > 0) {
+    const modelsStr = [...mismatchModels].join(", ");
+    recs.push({
+      id: "subagent_model_routing_mismatch",
+      severity: "medium",
+      category: "subagent_model_routing_mismatch",
+      title:
+        locale === "zh"
+          ? "检测到 Model='flash' Subagent 路由至重型档位"
+          : "Subagent Model='flash' routed to heavy/high-tier model",
+      evidence:
+        locale === "zh"
+          ? `检测到 ${mismatchSessions.size} 个 Subagent 会话显式传入 requested_model_tier='flash' 尝试降级，但运行时实际落盘模型为 ${modelsStr}（高思考/高单价档位），未能实现预期降本。`
+          : `Detected ${mismatchSessions.size} subagent session(s) requesting Model='flash' for cost savings, but runtime logs recorded heavy model(s): ${modelsStr}.`,
+      action:
+        locale === "zh"
+          ? "检查 CLI/AGY 的 flash 别名映射，或改用明确的低价轻量模型（如 gemini-3.5-flash-lite / flash_lite）以确保真实降级。"
+          : "Verify the CLI/AGY 'flash' tier mapping or specify an explicit lightweight model tier (e.g. flash_lite / gemini-3.5-flash-lite) to guarantee cost reduction.",
+      estimated_savings_pct: "40–70% on misrouted subagents",
+    });
+  }
+
+  // 9c. sonar_background_spend_spike
+  const totalBgUsd = sonarUsd + flashLiteUsd;
+  if (
+    sonarRequests > 0 &&
+    (sonarUsd >= 5 ||
+      (totalBgUsd > 0 && sonarUsd / totalBgUsd >= 0.7 && sonarUsd >= 0.5))
+  ) {
+    const sonarSharePct =
+      totalBgUsd > 0 ? Math.round((sonarUsd / totalBgUsd) * 1000) / 10 : 100;
+    recs.push({
+      id: "sonar_background_spend_spike",
+      severity: sonarUsd >= 20 ? "high" : "medium",
+      category: "sonar_background_spend_spike",
+      title:
+        locale === "zh"
+          ? `AGY 后台 Sonar 监控吞噬 ${sonarSharePct}% 后台成本（$${sonarUsd.toFixed(2)}）`
+          : `AGY background Sonar monitor drives ${sonarSharePct}% of background spend ($${sonarUsd.toFixed(2)})`,
+      evidence:
+        locale === "zh"
+          ? `后台 llm_monitor.go 中 Sonar（0% KV 缓存，${sonarRequests} 次调用 / ${sonarTokens.toLocaleString()} tokens）花费 $${sonarUsd.toFixed(2)}，占后台总成本 ${sonarSharePct}%；同期 Flash-Lite（${flashLiteRequests} 次调用）仅花费 $${flashLiteUsd.toFixed(2)}。`
+          : `Background llm_monitor.go Sonar calls (${sonarRequests} reqs, ${sonarTokens.toLocaleString()} tokens, 0% KV cache hit rate) cost $${sonarUsd.toFixed(2)} (${sonarSharePct}% of background spend), whereas Flash-Lite (${flashLiteRequests} reqs) cost only $${flashLiteUsd.toFixed(2)}.`,
+      action:
+        locale === "zh"
+          ? "避免长会话（>40K tokens）在空闲/挂起状态下长期驻留触发 Sonar 周期性全量扫描；及时新开会话或退出空闲进程。"
+          : "Avoid leaving large (>40K tokens) sessions idling in the background where Sonar periodically re-sends the full trajectory at 0% cache hit rate; close idle sessions promptly.",
+      estimated_savings_pct: "50–80% background spend",
+      estimated_wasted_usd: Math.round(sonarUsd * 100) / 100,
+    });
+  }
+
+  // 9d. subagent_context_bloat
+  if (bloated150kSessions.size > 0) {
+    recs.push({
+      id: "subagent_context_bloat",
+      severity: bloated200kSessions.size > 0 ? "high" : "medium",
+      category: "subagent_context_bloat",
+      title:
+        locale === "zh"
+          ? `检测到 ${bloated150kSessions.size} 个 Subagent 会话发生长程上下文膨胀（>=150K）`
+          : `Subagent context bloat detected in ${bloated150kSessions.size} session(s) (>=150K tokens)`,
+      evidence:
+        locale === "zh"
+          ? `${bloated150kSessions.size} 个 Subagent 会话峰值输入超过 150K tokens（其中 ${bloated200kSessions.size} 个突破 200K 红线），关联成本 $${bloatedSubagentUsd.toFixed(2)}。`
+          : `${bloated150kSessions.size} subagent session(s) exceeded 150K input tokens (${bloated200kSessions.size} exceeded 200K), accounting for $${bloatedSubagentUsd.toFixed(2)}.`,
+      action:
+        locale === "zh"
+          ? "对长程 Subagent（如 senior-cua-engineer / self）拆分阶段性子任务，或在接近 150K 时主动收敛回传主会话。"
+          : "Split long-running subagent tasks into smaller bounded phases and summarize back to the parent session before hitting 150K tokens.",
+      estimated_savings_pct: "20–35% subagent input tokens",
+    });
+  }
 }

@@ -10,13 +10,14 @@ import {
   type UsageRecord,
   getOrCreateLocalSalt,
   hashProjectPath,
+  sanitizeSubagentType,
   sanitizeUsagePayload,
 } from "../privacy.js";
 import {
   type CliLogAuthEvent,
   resolveAuthModeFromCliLogs,
 } from "./cli-log.js";
-import type { AuthMode } from "../types.js";
+import type { AuthMode, RequestedModelTier, SessionKind } from "../types.js";
 
 /**
  * Pure structural metadata extracted from an AGY transcript.jsonl.
@@ -908,6 +909,238 @@ export function extractTranscriptExplicitModel(
   return trimmed;
 }
 
+interface SubagentLinkMeta {
+  parentId: string;
+  subagentType: string | null;
+  requestedModelTier: RequestedModelTier;
+}
+
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+
+function normalizeRequestedModelTier(raw: unknown): RequestedModelTier {
+  if (raw === undefined || raw === null) {
+    return "omitted";
+  }
+  if (typeof raw !== "string") {
+    return "unknown";
+  }
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) {
+    return "omitted";
+  }
+  if (trimmed === "inherit") return "inherit";
+  if (trimmed === "flash") return "flash";
+  if (trimmed === "flash_lite" || trimmed === "flash-lite") return "flash_lite";
+  if (trimmed === "pro") return "pro";
+  return "unknown";
+}
+
+function extractConversationIdFromEvent(event: Record<string, unknown>): string | null {
+  const direct = event.conversationId ?? event.conversation_id;
+  if (typeof direct === "string" && UUID_RE.test(direct)) {
+    return direct.match(UUID_RE)![0]!;
+  }
+  for (const key of ["response", "output", "result", "content", "text", "message"] as const) {
+    const val = event[key];
+    if (typeof val === "string") {
+      const m = val.match(UUID_RE);
+      if (m?.[0]) {
+        return m[0];
+      }
+    } else if (val && typeof val === "object" && !Array.isArray(val)) {
+      const nested = val as Record<string, unknown>;
+      const nestedId = nested.conversationId ?? nested.conversation_id;
+      if (typeof nestedId === "string" && UUID_RE.test(nestedId)) {
+        return nestedId.match(UUID_RE)![0]!;
+      }
+      const serialized = JSON.stringify(nested);
+      const m = serialized.match(UUID_RE);
+      if (m?.[0]) {
+        return m[0];
+      }
+    }
+  }
+  return null;
+}
+
+function asPlainObject(val: unknown): Record<string, unknown> {
+  return val && typeof val === "object" && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : {};
+}
+
+function extractSubagentInvocationsFromEvents(
+  parentSessionId: string,
+  events: Record<string, unknown>[],
+  childToParent: Map<string, SubagentLinkMeta>,
+): void {
+  const matchedChildIds = new Set<string>();
+  for (let i = 0; i < events.length; i += 1) {
+    const parsed = events[i]!;
+    const calls: Array<{
+      name: string;
+      args: Record<string, unknown>;
+      callId: string | null;
+    }> = [];
+
+    if (Array.isArray(parsed.tool_calls)) {
+      for (const tc of parsed.tool_calls) {
+        if (!tc || typeof tc !== "object") continue;
+        const tcObj = tc as Record<string, unknown>;
+        const rawName = tcObj.tool_name ?? tcObj.name;
+        const name = typeof rawName === "string" ? rawName.trim() : "";
+        if (name === "invoke_subagent" || name === "swarm") {
+          calls.push({
+            name,
+            args: asPlainObject(
+              parseMaybeJsonArgs(
+                tcObj.arguments ?? tcObj.args ?? tcObj.input ?? tcObj.params,
+              ),
+            ),
+            callId:
+              typeof tcObj.id === "string"
+                ? tcObj.id
+                : typeof tcObj.call_id === "string"
+                  ? tcObj.call_id
+                  : null,
+          });
+        }
+      }
+    } else {
+      const rawName = parsed.tool_name ?? parsed.name;
+      const name = typeof rawName === "string" ? rawName.trim() : "";
+      if (name === "invoke_subagent" || name === "swarm") {
+        calls.push({
+          name,
+          args: asPlainObject(
+            parseMaybeJsonArgs(
+              parsed.arguments ?? parsed.args ?? parsed.input ?? parsed.params,
+            ),
+          ),
+          callId:
+            typeof parsed.id === "string"
+              ? parsed.id
+              : typeof parsed.call_id === "string"
+                ? parsed.call_id
+                : null,
+        });
+      }
+    }
+
+    if (calls.length === 0) continue;
+
+    for (const call of calls) {
+      const subagentType = sanitizeSubagentType(
+        call.args.TypeName ??
+          call.args.type_name ??
+          call.args.type ??
+          call.args.subagent_type ??
+          call.args.name,
+      );
+      const requestedModelTier = normalizeRequestedModelTier(
+        call.args.Model ?? call.args.model,
+      );
+
+      const maxScan = Math.min(events.length - 1, i + 12);
+      let matchedId: string | null = null;
+
+      if (call.callId) {
+        for (let j = i + 1; j <= maxScan; j += 1) {
+          const ev = events[j]!;
+          const evCallId = ev.tool_call_id ?? ev.call_id;
+          if (evCallId === call.callId) {
+            const candidate = extractConversationIdFromEvent(ev);
+            if (candidate && candidate !== parentSessionId) {
+              matchedId = candidate;
+              break;
+            }
+          }
+        }
+      }
+
+      if (!matchedId) {
+        for (let j = i + 1; j <= maxScan; j += 1) {
+          const ev = events[j]!;
+          const candidate = extractConversationIdFromEvent(ev);
+          if (
+            candidate &&
+            candidate !== parentSessionId &&
+            !matchedChildIds.has(candidate)
+          ) {
+            matchedId = candidate;
+            break;
+          }
+        }
+      }
+
+      if (matchedId) {
+        matchedChildIds.add(matchedId);
+        if (!childToParent.has(matchedId)) {
+          childToParent.set(matchedId, {
+            parentId: parentSessionId,
+            subagentType,
+            requestedModelTier,
+          });
+        }
+      }
+    }
+  }
+}
+
+function classifySessionRole(events: Record<string, unknown>[]): {
+  hasUserExplicit: boolean;
+  firstIsSystemSdk: boolean;
+} {
+  let hasUserExplicit = false;
+  let firstIsSystemSdk = false;
+
+  for (let i = 0; i < events.length; i += 1) {
+    const parsed = events[i]!;
+    const role = typeof parsed.role === "string" ? parsed.role.toLowerCase() : "";
+    const eventType =
+      typeof parsed.type === "string" ? parsed.type.toUpperCase() : "";
+    const source =
+      typeof parsed.source === "string" ? parsed.source.toUpperCase() : "";
+
+    if (i === 0) {
+      firstIsSystemSdk =
+        source === "SYSTEM_SDK" ||
+        eventType === "SYSTEM_MESSAGE" ||
+        eventType === "SYSTEM";
+    }
+    if (
+      source === "USER_EXPLICIT" ||
+      role === "user" ||
+      eventType === "USER_MESSAGE" ||
+      eventType === "USER_INPUT"
+    ) {
+      hasUserExplicit = true;
+    }
+  }
+
+  return { hasUserExplicit, firstIsSystemSdk };
+}
+
+function resolveProjectHashWithParentChain(
+  sessionId: string,
+  projectIndex: Map<string, string>,
+  childToParent: Map<string, SubagentLinkMeta>,
+): string | null {
+  const visited = new Set<string>();
+  let current: string | undefined = sessionId;
+  let depth = 0;
+  while (current && depth < 10 && !visited.has(current)) {
+    visited.add(current);
+    const direct = projectIndex.get(current);
+    if (direct) {
+      return direct;
+    }
+    current = childToParent.get(current)?.parentId;
+    depth += 1;
+  }
+  return null;
+}
+
 export async function collectTranscriptUsageRecords(
   options?: CollectTranscriptUsageOptions,
 ): Promise<TranscriptUsageCollection> {
@@ -943,6 +1176,18 @@ export async function collectTranscriptUsageRecords(
     };
   }
 
+  // Pass 1: parse all transcripts and build parent -> child subagent graph
+  const sessionEventsMap = new Map<
+    string,
+    {
+      parsedEvents: Record<string, unknown>[];
+      dominantModel: string | null;
+      hasUserExplicit: boolean;
+      firstIsSystemSdk: boolean;
+    }
+  >();
+  const childToParent = new Map<string, SubagentLinkMeta>();
+
   for (const sessionId of sessionDirs) {
     const transcriptPath = join(
       brainDir,
@@ -957,9 +1202,6 @@ export async function collectTranscriptUsageRecords(
     } catch {
       continue;
     }
-
-    const projectHash = projectIndex.get(sessionId) ?? null;
-    let sessionHadRecord = false;
 
     const parsedEvents: Record<string, unknown>[] = [];
     const modelFreq = new Map<string, number>();
@@ -1001,6 +1243,31 @@ export async function collectTranscriptUsageRecords(
       }
     }
 
+    const { hasUserExplicit, firstIsSystemSdk } = classifySessionRole(parsedEvents);
+    extractSubagentInvocationsFromEvents(sessionId, parsedEvents, childToParent);
+
+    sessionEventsMap.set(sessionId, {
+      parsedEvents,
+      dominantModel,
+      hasUserExplicit,
+      firstIsSystemSdk,
+    });
+  }
+
+  // Pass 2: emit usage records with inherited project_hash & session_kind attribution
+  for (const [sessionId, sessionData] of sessionEventsMap.entries()) {
+    const { parsedEvents, dominantModel, hasUserExplicit, firstIsSystemSdk } = sessionData;
+    const subagentMeta = childToParent.get(sessionId);
+    const isUserSubagent =
+      !hasUserExplicit && (firstIsSystemSdk || subagentMeta !== undefined);
+    const baseSessionKind: SessionKind = isUserSubagent ? "user_subagent" : "parent";
+    const projectHash = resolveProjectHashWithParentChain(
+      sessionId,
+      projectIndex,
+      childToParent,
+    );
+
+    let sessionHadRecord = false;
     let lastSeenModel: string | null = null;
 
     for (const parsed of parsedEvents) {
@@ -1069,6 +1336,9 @@ export async function collectTranscriptUsageRecords(
             })
           : (options?.authMode ?? "unknown");
 
+      const eventSessionKind: SessionKind =
+        typeStr === "CHECKPOINT" ? "agy_checkpoint" : baseSessionKind;
+
       const record = sanitizeUsagePayload(
         {
           ts: new Date(tsMs).toISOString(),
@@ -1084,6 +1354,17 @@ export async function collectTranscriptUsageRecords(
           turn_index: typeof parsed.step_index === "number" ? parsed.step_index : 0,
           project_hash: projectHash,
           auth_mode: resolvedAuthMode,
+          session_kind: eventSessionKind,
+          parent_session_id:
+            eventSessionKind === "user_subagent" ? (subagentMeta?.parentId ?? null) : null,
+          subagent_type:
+            eventSessionKind === "user_subagent"
+              ? (subagentMeta?.subagentType ?? "unknown")
+              : null,
+          requested_model_tier:
+            eventSessionKind === "user_subagent"
+              ? (subagentMeta?.requestedModelTier ?? "unknown")
+              : null,
         },
         salt,
       );

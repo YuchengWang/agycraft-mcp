@@ -25,6 +25,7 @@ import {
   getAgyCliLogDir,
   getAgyHistoryPath,
 } from "../src/paths.js";
+import { hashProjectPath, hashSessionId } from "../src/privacy.js";
 
 describe("Collectors", () => {
   let tempDir: string;
@@ -784,5 +785,124 @@ describe("Collectors", () => {
     expect(signals.backgroundRecords).toHaveLength(1);
     const recTs = Date.parse(signals.backgroundRecords[0]!.ts);
     expect(recTs).toBe(new Date(2025, 11, 4, 9, 1, 0, 0).getTime());
+    expect(signals.backgroundRecords[0]!.session_kind).toBe("agy_monitor");
+  });
+
+  it("attributes parent, user_subagent, agy_checkpoint and inherits project_hash across invoke_subagent chain", async () => {
+    const brainDir = join(tempDir, "brain-subagent");
+    const historyPath = join(tempDir, "history.jsonl");
+    const salt = "fedcba9876543210fedcba9876543210";
+    const nowMs = Date.parse("2026-12-04T12:00:00.000Z");
+
+    const parentId = "aaaaaaaa-1111-2222-3333-444444444444";
+    const childId = "bbbbbbbb-1111-2222-3333-444444444444";
+    const workspaceDir = "/tmp/fake-workspace-alpha";
+    const expectedProjectHash = hashProjectPath(workspaceDir, salt);
+
+    // Only parent is recorded in history.jsonl (child subagent has no entry in history.jsonl)
+    await writeFile(
+      historyPath,
+      JSON.stringify({ conversationId: parentId, workspace: workspaceDir }) + "\n",
+      "utf8",
+    );
+
+    const parentLogsDir = join(brainDir, parentId, ".system_generated", "logs");
+    const childLogsDir = join(brainDir, childId, ".system_generated", "logs");
+    await mkdir(parentLogsDir, { recursive: true });
+    await mkdir(childLogsDir, { recursive: true });
+
+    await writeFile(
+      join(parentLogsDir, "transcript.jsonl"),
+      [
+        JSON.stringify({
+          ts: "2026-12-04T11:00:00.000Z",
+          source: "USER_EXPLICIT",
+          role: "user",
+        }),
+        JSON.stringify({
+          ts: "2026-12-04T11:00:05.000Z",
+          type: "PLANNER_RESPONSE",
+          model: "gemini-4-hydrogen-medium",
+          input_tokens: 10_000,
+          cache_read_tokens: 40_000,
+          output_tokens: 500,
+          tool_calls: [
+            {
+              id: "call_sub_1",
+              name: "invoke_subagent",
+              args: { TypeName: "research", Model: "flash", Role: "Code Researcher" },
+            },
+          ],
+        }),
+        JSON.stringify({
+          ts: "2026-12-04T11:00:06.000Z",
+          type: "TOOL_RESPONSE",
+          tool_call_id: "call_sub_1",
+          output: `Subagent launched with conversationId: ${childId}`,
+        }),
+        JSON.stringify({
+          ts: "2026-12-04T11:05:00.000Z",
+          type: "CHECKPOINT",
+          input_tokens: 1_000,
+          cache_read_tokens: 49_000,
+          output_tokens: 200,
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    await writeFile(
+      join(childLogsDir, "transcript.jsonl"),
+      [
+        JSON.stringify({
+          ts: "2026-12-04T11:00:07.000Z",
+          type: "SYSTEM_MESSAGE",
+          source: "SYSTEM_SDK",
+        }),
+        JSON.stringify({
+          ts: "2026-12-04T11:00:10.000Z",
+          type: "PLANNER_RESPONSE",
+          model: "gemini-4-hydrogen-tiered-high",
+          input_tokens: 24_000,
+          cache_read_tokens: 0,
+          output_tokens: 1_200,
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const collected = await collectTranscriptUsageRecords({
+      brainDir,
+      historyPath,
+      salt,
+      nowMs,
+    });
+
+    expect(collected.attributed_session_count).toBe(2);
+    expect(collected.unattributed_session_count).toBe(0);
+    expect(collected.records).toHaveLength(3);
+
+    const parentRec = collected.records.find(
+      (r) => r.session_hash === hashSessionId(parentId, salt) && r.session_kind === "parent",
+    );
+    const checkpointRec = collected.records.find(
+      (r) => r.session_kind === "agy_checkpoint",
+    );
+    const childRec = collected.records.find(
+      (r) => r.session_hash === hashSessionId(childId, salt),
+    );
+
+    expect(parentRec).toBeDefined();
+    expect(parentRec?.project_hash).toBe(expectedProjectHash);
+
+    expect(checkpointRec).toBeDefined();
+    expect(checkpointRec?.project_hash).toBe(expectedProjectHash);
+
+    expect(childRec).toBeDefined();
+    expect(childRec?.session_kind).toBe("user_subagent");
+    expect(childRec?.project_hash).toBe(expectedProjectHash);
+    expect(childRec?.parent_session_hash).toBe(hashSessionId(parentId, salt));
+    expect(childRec?.subagent_type).toBe("research");
+    expect(childRec?.requested_model_tier).toBe("flash");
   });
 });

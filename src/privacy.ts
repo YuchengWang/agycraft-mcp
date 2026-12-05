@@ -2,7 +2,9 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { getSaltFilePath } from "./paths.js";
-import type { AuthMode } from "./types.js";
+import type { AuthMode, RequestedModelTier, SessionKind } from "./types.js";
+
+export type { RequestedModelTier, SessionKind };
 
 /**
  * Strict numeric/metadata whitelist for local usage telemetry.
@@ -26,6 +28,10 @@ export interface UsageRecord {
   project_hash?: string | null;
   auth_mode?: AuthMode;
   data_quality?: "exact" | "estimated_from_cli_log";
+  session_kind?: SessionKind | null;
+  parent_session_hash?: string | null;
+  subagent_type?: string | null;
+  requested_model_tier?: RequestedModelTier | null;
 }
 
 export const USAGE_RECORD_WHITELIST_KEYS = [
@@ -46,6 +52,10 @@ export const USAGE_RECORD_WHITELIST_KEYS = [
   "project_hash",
   "auth_mode",
   "data_quality",
+  "session_kind",
+  "parent_session_hash",
+  "subagent_type",
+  "requested_model_tier",
 ] as const;
 
 const ALLOWED_PROVIDERS = new Set(["google", "antigravity", "other"]);
@@ -56,8 +66,23 @@ const ALLOWED_AUTH_MODES = new Set<AuthMode>([
   "api_key",
   "unknown",
 ]);
+const ALLOWED_SESSION_KINDS = new Set<SessionKind>([
+  "parent",
+  "user_subagent",
+  "agy_monitor",
+  "agy_checkpoint",
+]);
+const ALLOWED_MODEL_TIERS = new Set<RequestedModelTier>([
+  "inherit",
+  "omitted",
+  "flash",
+  "flash_lite",
+  "pro",
+  "unknown",
+]);
 const SAFE_MODEL_RE = /^[a-zA-Z0-9._:-]{1,64}$/;
 const SAFE_ERROR_CODE_RE = /^[A-Z0-9_:-]{1,48}$/;
+const SAFE_SUBAGENT_TYPE_RE = /^[a-zA-Z0-9_-]{1,32}$/;
 
 const cachedSalts = new Map<string, string>();
 
@@ -174,6 +199,66 @@ export function sanitizeAuthMode(raw: unknown): AuthMode {
   return "unknown";
 }
 
+export function sanitizeSessionKind(raw: unknown): SessionKind | null {
+  if (typeof raw === "string") {
+    const normalized = raw.trim().toLowerCase() as SessionKind;
+    if (ALLOWED_SESSION_KINDS.has(normalized)) {
+      return normalized;
+    }
+  }
+  return null;
+}
+
+export function sanitizeSubagentType(raw: unknown): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    trimmed.includes("@") ||
+    trimmed.includes(" ") ||
+    !SAFE_SUBAGENT_TYPE_RE.test(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed.toLowerCase();
+}
+
+export function sanitizeRequestedModelTier(
+  raw: unknown,
+): RequestedModelTier | null {
+  if (typeof raw === "string") {
+    const normalized = raw.trim().toLowerCase() as RequestedModelTier;
+    if (ALLOWED_MODEL_TIERS.has(normalized)) {
+      return normalized;
+    }
+  }
+  return null;
+}
+
+function sanitizeParentSessionHash(
+  rawHash: unknown,
+  rawParentId: unknown,
+  salt: string,
+): string | null {
+  if (typeof rawHash === "string") {
+    const trimmedHash = rawHash.trim();
+    if (/^[a-f0-9]{8,16}$/.test(trimmedHash)) {
+      return trimmedHash;
+    }
+    if (trimmedHash.length > 0) {
+      return hashSessionId(trimmedHash, salt);
+    }
+  }
+  if (typeof rawParentId === "string" && rawParentId.trim().length > 0) {
+    return hashSessionId(rawParentId.trim(), salt);
+  }
+  return null;
+}
+
 function sanitizeIsoTimestamp(raw: unknown): string {
   if (typeof raw === "string") {
     const parsed = Date.parse(raw);
@@ -279,5 +364,13 @@ export function sanitizeUsagePayload(
       raw.data_quality === "estimated_from_cli_log"
         ? "estimated_from_cli_log"
         : "exact",
+    session_kind: sanitizeSessionKind(raw.session_kind),
+    parent_session_hash: sanitizeParentSessionHash(
+      raw.parent_session_hash,
+      raw.parent_session_id,
+      salt,
+    ),
+    subagent_type: sanitizeSubagentType(raw.subagent_type),
+    requested_model_tier: sanitizeRequestedModelTier(raw.requested_model_tier),
   };
 }

@@ -361,3 +361,17 @@ export interface AuthContext {
   detected_channels?: string[];
   env_conflicts?: Record<string, string[]>;
 }
+
+export type SessionKind =
+  | "parent"
+  | "user_subagent"
+  | "agy_monitor"
+  | "agy_checkpoint";
+
+export type RequestedModelTier =
+  | "inherit"
+  | "omitted"
+  | "flash"
+  | "flash_lite"
+  | "pro"
+  | "unknown";

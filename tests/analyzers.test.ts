@@ -1138,4 +1138,176 @@ describe("Analyzers", () => {
     expect(pollRec?.action).toContain("NotificationTimeoutSeconds");
     expect(pollRec?.action).toContain("PreToolUse");
   });
+
+  it("splits by_session_kind with strict USD cost conservation and detects v0.3.0 subagent/sonar antipatterns", () => {
+    const modelsSnap = JSON.parse(
+      readFileSync(join(process.cwd(), "snapshots/models.json"), "utf8"),
+    ) as ModelsSnapshot;
+    const nowMs = Date.parse("2026-12-04T12:00:00.000Z");
+    const ts = new Date(nowMs - 3600_000).toISOString();
+
+    const records: UsageRecord[] = [
+      {
+        v: 1,
+        ts,
+        provider: "antigravity",
+        product: "agy",
+        session_hash: "parent-1",
+        model: "gemini-4-hydrogen-medium",
+        input_tokens: 10_000,
+        cache_read_tokens: 90_000,
+        output_tokens: 1_000,
+        context_used_pct: null,
+        tool_calls: 1,
+        turn_index: 1,
+        error_code: null,
+        project_hash: "proj12345678",
+        auth_mode: "google_oauth",
+        session_kind: "parent",
+      },
+      // 4 inherit subagents (with 1 bloated >=200K) + 1 misrouted flash subagent
+      ...Array.from({ length: 4 }, (_, idx) => ({
+        v: 1 as const,
+        ts,
+        provider: "antigravity" as const,
+        product: "agy" as const,
+        session_hash: `sub-inherit-${idx}`,
+        model: "gemini-4-hydrogen-medium",
+        input_tokens: 40_000,
+        cache_read_tokens: idx === 0 ? 180_000 : 0,
+        output_tokens: 20_000,
+        context_used_pct: null,
+        tool_calls: 2,
+        turn_index: 1,
+        error_code: null,
+        project_hash: "proj12345678",
+        auth_mode: "google_oauth",
+        session_kind: "user_subagent" as const,
+        parent_session_hash: "parent-1",
+        subagent_type: idx === 0 ? "senior-cua-engineer" : "research",
+        requested_model_tier: "inherit" as const,
+      })),
+      {
+        v: 1,
+        ts,
+        provider: "antigravity",
+        product: "agy",
+        session_hash: "sub-flash-1",
+        model: "gemini-4-hydrogen-tiered-high",
+        input_tokens: 20_000,
+        cache_read_tokens: 0,
+        output_tokens: 1_000,
+        context_used_pct: null,
+        tool_calls: 1,
+        turn_index: 1,
+        error_code: null,
+        project_hash: "proj12345678",
+        auth_mode: "google_oauth",
+        session_kind: "user_subagent",
+        parent_session_hash: "parent-1",
+        subagent_type: "explorer",
+        requested_model_tier: "flash",
+      },
+      // Sonar monitor (expensive, 0% cache) vs Flash-Lite monitor (cheap)
+      {
+        v: 1,
+        ts,
+        provider: "antigravity",
+        product: "agy",
+        session_hash: "cli-mon-sonar",
+        model: "gemini-4-hydrogen-sonar",
+        input_tokens: 1_000_000,
+        cache_read_tokens: 0,
+        output_tokens: 5_000,
+        context_used_pct: null,
+        tool_calls: 0,
+        turn_index: 1,
+        error_code: null,
+        project_hash: null,
+        auth_mode: "google_oauth",
+        data_quality: "estimated_from_cli_log",
+        session_kind: "agy_monitor",
+      },
+      {
+        v: 1,
+        ts,
+        provider: "antigravity",
+        product: "agy",
+        session_hash: "cli-mon-lite",
+        model: "gemini-3.5-flash-lite",
+        input_tokens: 100_000,
+        cache_read_tokens: 0,
+        output_tokens: 2_000,
+        context_used_pct: null,
+        tool_calls: 0,
+        turn_index: 1,
+        error_code: null,
+        project_hash: null,
+        auth_mode: "google_oauth",
+        data_quality: "estimated_from_cli_log",
+        session_kind: "agy_monitor",
+      },
+      // Checkpoint
+      {
+        v: 1,
+        ts,
+        provider: "antigravity",
+        product: "agy",
+        session_hash: "parent-1",
+        model: "gemini-4-hydrogen-medium",
+        input_tokens: 500,
+        cache_read_tokens: 49_500,
+        output_tokens: 100,
+        context_used_pct: null,
+        tool_calls: 0,
+        turn_index: 2,
+        error_code: null,
+        project_hash: "proj12345678",
+        auth_mode: "google_oauth",
+        session_kind: "agy_checkpoint",
+      },
+    ];
+
+    const analysis = analyzeTokenWindow(records, {
+      window: "24h",
+      models: modelsSnap.models,
+      normalizationRules: modelsSnap.normalization_rules,
+      nowMs,
+    });
+
+    expect(analysis.by_session_kind).toHaveLength(5);
+    const kindSumUsd = analysis.by_session_kind!.reduce(
+      (s, k) => s + k.estimated_total_usd,
+      0,
+    );
+    expect(Math.abs(kindSumUsd - analysis.thinking_cost_estimate.estimated_total_usd)).toBeLessThan(0.01);
+
+    const kindSumTokens = analysis.by_session_kind!.reduce((s, k) => s + k.total_tokens, 0);
+    expect(kindSumTokens).toBe(analysis.total_tokens);
+
+    const sonarBucket = analysis.by_session_kind!.find(
+      (k) => k.session_kind === "agy_monitor_sonar",
+    )!;
+    const liteBucket = analysis.by_session_kind!.find(
+      (k) => k.session_kind === "agy_monitor_flash_lite",
+    )!;
+    expect(sonarBucket.record_count).toBe(1);
+    expect(liteBucket.record_count).toBe(1);
+    expect(sonarBucket.estimated_total_usd).toBeGreaterThan(liteBucket.estimated_total_usd);
+
+    expect(analysis.subagent_summary).toBeDefined();
+    expect(analysis.subagent_summary?.session_count).toBe(5);
+    expect(analysis.subagent_summary?.bloated_subagent_count_200k).toBe(1);
+
+    const report = analyzeAntipatterns(records, {
+      window: "24h",
+      models: modelsSnap.models,
+      nowMs,
+    });
+    const cats = new Set(report.recommendations.map((r) => r.category));
+    expect(cats.has("subagent_model_downgrade_opportunity")).toBe(true);
+    expect(cats.has("subagent_model_routing_mismatch")).toBe(true);
+    expect(cats.has("sonar_background_spend_spike")).toBe(true);
+    expect(cats.has("subagent_context_bloat")).toBe(true);
+  });
 });

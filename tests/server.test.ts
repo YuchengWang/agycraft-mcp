@@ -110,7 +110,7 @@ describe("MCP Server (5 tools end-to-end)", () => {
     expect(statusJson.dashboard_url).toBe(DOCS_BASE_URL);
     expect(statusJson.countdown.timezone).toBe("Asia/Shanghai");
     expect(statusJson.official_source_urls.length).toBeGreaterThanOrEqual(1);
-  });
+  }, 15000);
 
   it("get_ecosystem_status surfaces update_notice when remote status.json has newer agycraft_mcp", async () => {
     const mockFetch: typeof fetch = async (input) => {

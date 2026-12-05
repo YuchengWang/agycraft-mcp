@@ -1,6 +1,6 @@
 {
   "name": "agycraft-mcp",
-  "version": "0.2.7",
+  "version": "0.3.0",
   "mcpName": "io.github.YuchengWang/agycraft-mcp",
   "description": "Privacy-first local MCP server & CLI doctor for Antigravity (AGY) and Gemini CLI — token usage audit, KV cache diagnostics, error attribution, and model selection.",
   "license": "MIT",

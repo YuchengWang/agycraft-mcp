@@ -24,6 +24,45 @@ export interface ModelUsageBreakdown {
   shared_bucket_cost_tier: string;
 }
 
+export type SessionKindBreakdownKey =
+  | "parent"
+  | "user_subagent"
+  | "agy_monitor_sonar"
+  | "agy_monitor_flash_lite"
+  | "agy_checkpoint";
+
+export interface SessionKindBreakdown {
+  session_kind: SessionKindBreakdownKey;
+  session_count: number;
+  record_count: number;
+  uncached_input_tokens: number;
+  cache_read_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cache_hit_rate_pct: number;
+  estimated_total_usd: number;
+  cost_share_pct: number;
+  cold_start_requests: number;
+}
+
+export interface SubagentTypeSummary {
+  subagent_type: string;
+  session_count: number;
+  record_count: number;
+  total_tokens: number;
+  estimated_total_usd: number;
+}
+
+export interface SubagentSummary {
+  session_count: number;
+  record_count: number;
+  inherit_share_pct: number;
+  bloated_subagent_count_150k: number;
+  bloated_subagent_count_200k: number;
+  top_subagent_types: SubagentTypeSummary[];
+}
+
 export interface TokenWindowAnalysis {
   window: UsageWindow;
   product_filter: string;
@@ -61,6 +100,8 @@ export interface TokenWindowAnalysis {
     note: string;
   };
   by_model: ModelUsageBreakdown[];
+  by_session_kind?: SessionKindBreakdown[];
+  subagent_summary?: SubagentSummary;
 }
 
 export const WINDOW_MS: Record<Exclude<UsageWindow, "all">, number> = {
@@ -650,6 +691,52 @@ export function analyzeTokenWindow(
     }
   >();
 
+  const kindMap = new Map<
+    SessionKindBreakdownKey,
+    {
+      sessions: Set<string>;
+      recordCount: number;
+      uncachedInput: number;
+      cacheRead: number;
+      output: number;
+      usd: number;
+      coldStartRequests: number;
+    }
+  >();
+  const subagentSessionsAll = new Set<string>();
+  const subagentSessionsInherit = new Set<string>();
+  const subagentSessions150k = new Set<string>();
+  const subagentSessions200k = new Set<string>();
+  const subagentTypeMap = new Map<
+    string,
+    {
+      sessions: Set<string>;
+      recordCount: number;
+      totalTokens: number;
+      usd: number;
+    }
+  >();
+
+  const classifyRecordKind = (r: UsageRecord): SessionKindBreakdownKey => {
+    if (
+      r.session_kind === "agy_monitor" ||
+      r.data_quality === "estimated_from_cli_log"
+    ) {
+      const m = r.model.toLowerCase();
+      if (m.includes("flash-lite") || m.includes("flash_lite")) {
+        return "agy_monitor_flash_lite";
+      }
+      return "agy_monitor_sonar";
+    }
+    if (r.session_kind === "agy_checkpoint") {
+      return "agy_checkpoint";
+    }
+    if (r.session_kind === "user_subagent") {
+      return "user_subagent";
+    }
+    return "parent";
+  };
+
   for (const r of filtered) {
     const uncached = r.input_tokens;
     const cacheRead = r.cache_read_tokens ?? 0;
@@ -709,6 +796,67 @@ export function analyzeTokenWindow(
       agg.output += r.output_tokens;
       modelMap.set(canonicalModel, agg);
     }
+
+    const kindKey = classifyRecordKind(r);
+    const kAgg = kindMap.get(kindKey) ?? {
+      sessions: new Set<string>(),
+      recordCount: 0,
+      uncachedInput: 0,
+      cacheRead: 0,
+      output: 0,
+      usd: 0,
+      coldStartRequests: 0,
+    };
+    kAgg.sessions.add(sessionKey);
+    kAgg.recordCount += 1;
+    kAgg.uncachedInput += uncached;
+    kAgg.cacheRead += cacheRead;
+    kAgg.output += r.output_tokens;
+    if (reqTotalInput > 0 && cacheRead === 0) {
+      kAgg.coldStartRequests += 1;
+    }
+    if (!isZeroTokenUnknownLifecycleEvent(r)) {
+      const recCost = estimateTokenCosts(
+        {
+          model: r.model,
+          uncachedInputTokens: uncached,
+          cacheReadTokens: cacheRead,
+          outputTokens: r.output_tokens,
+        },
+        catalog,
+        rules,
+      );
+      kAgg.usd += recCost.inputUsd + recCost.outputUsd;
+
+      if (kindKey === "user_subagent") {
+        subagentSessionsAll.add(sessionKey);
+        if (
+          r.requested_model_tier === "inherit" ||
+          r.requested_model_tier === "omitted"
+        ) {
+          subagentSessionsInherit.add(sessionKey);
+        }
+        if (reqTotalInput >= 150_000) {
+          subagentSessions150k.add(sessionKey);
+        }
+        if (reqTotalInput >= 200_000) {
+          subagentSessions200k.add(sessionKey);
+        }
+        const stKey = r.subagent_type || "unknown";
+        const stAgg = subagentTypeMap.get(stKey) ?? {
+          sessions: new Set<string>(),
+          recordCount: 0,
+          totalTokens: 0,
+          usd: 0,
+        };
+        stAgg.sessions.add(sessionKey);
+        stAgg.recordCount += 1;
+        stAgg.totalTokens += reqTotalInput + r.output_tokens;
+        stAgg.usd += recCost.inputUsd + recCost.outputUsd;
+        subagentTypeMap.set(stKey, stAgg);
+      }
+    }
+    kindMap.set(kindKey, kAgg);
   }
 
   let totalInputUsd = 0;
@@ -779,6 +927,75 @@ export function analyzeTokenWindow(
   const outputCostSharePct =
     totalUsd > 0 ? Math.round((totalOutputUsd / totalUsd) * 1000) / 10 : 0;
 
+  const KIND_ORDER: SessionKindBreakdownKey[] = [
+    "parent",
+    "user_subagent",
+    "agy_monitor_sonar",
+    "agy_monitor_flash_lite",
+    "agy_checkpoint",
+  ];
+  const bySessionKind: SessionKindBreakdown[] = KIND_ORDER.map((kind) => {
+    const k = kindMap.get(kind);
+    if (!k) {
+      return {
+        session_kind: kind,
+        session_count: 0,
+        record_count: 0,
+        uncached_input_tokens: 0,
+        cache_read_tokens: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        total_tokens: 0,
+        cache_hit_rate_pct: 0,
+        estimated_total_usd: 0,
+        cost_share_pct: 0,
+        cold_start_requests: 0,
+      };
+    }
+    const kInput = k.uncachedInput + k.cacheRead;
+    const kTotal = kInput + k.output;
+    return {
+      session_kind: kind,
+      session_count: k.sessions.size,
+      record_count: k.recordCount,
+      uncached_input_tokens: k.uncachedInput,
+      cache_read_tokens: k.cacheRead,
+      input_tokens: kInput,
+      output_tokens: k.output,
+      total_tokens: kTotal,
+      cache_hit_rate_pct:
+        kInput > 0 ? Math.round((k.cacheRead / kInput) * 1000) / 10 : 0,
+      estimated_total_usd: round4(k.usd),
+      cost_share_pct:
+        totalUsd > 0 ? Math.round((k.usd / totalUsd) * 1000) / 10 : 0,
+      cold_start_requests: k.coldStartRequests,
+    };
+  });
+
+  const subagentSummary: SubagentSummary | undefined =
+    subagentSessionsAll.size > 0
+      ? {
+          session_count: subagentSessionsAll.size,
+          record_count: kindMap.get("user_subagent")?.recordCount ?? 0,
+          inherit_share_pct:
+            Math.round(
+              (subagentSessionsInherit.size / subagentSessionsAll.size) * 1000,
+            ) / 10,
+          bloated_subagent_count_150k: subagentSessions150k.size,
+          bloated_subagent_count_200k: subagentSessions200k.size,
+          top_subagent_types: [...subagentTypeMap.entries()]
+            .map(([st, v]) => ({
+              subagent_type: st,
+              session_count: v.sessions.size,
+              record_count: v.recordCount,
+              total_tokens: v.totalTokens,
+              estimated_total_usd: round4(v.usd),
+            }))
+            .sort((a, b) => b.estimated_total_usd - a.estimated_total_usd)
+            .slice(0, 5),
+        }
+      : undefined;
+
   const risk = assessSharedBucketRisk(
     options.window,
     totalTokens,
@@ -831,6 +1048,8 @@ export function analyzeTokenWindow(
           : "Estimated at API list rates (API-equivalent shadow cost under subscription plans). Thinking tokens are billed at output rates (typically 4x–8x input cost). High output cost share signals a Thinking-budget or model-tier optimization opportunity.",
     },
     by_model: byModel,
+    by_session_kind: bySessionKind,
+    ...(subagentSummary ? { subagent_summary: subagentSummary } : {}),
   };
 }
 

@@ -235,7 +235,7 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
   // 1. analyze_token_usage
   server.tool(
     "analyze_token_usage",
-    "Analyze local 5h/24h/7d/30d/all token usage, KV cache efficiency, shared-bucket exhaustion risk, and optional hourly/daily/weekly/monthly time series. 100% local numeric metadata only.",
+    "Analyze local 5h/24h/7d/30d/all token usage, KV cache efficiency, shared-bucket exhaustion risk, session-kind cost attribution (parent, user_subagent, agy_monitor_sonar, agy_monitor_flash_lite, agy_checkpoint), and optional hourly/daily/weekly/monthly time series. 100% local numeric metadata only.",
     {
       window: z.enum(["5h", "24h", "7d", "30d", "all"]).default("5h"),
       granularity: z
@@ -458,7 +458,7 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
   // 2. get_saving_recommendations
   server.tool(
     "get_saving_recommendations",
-    "Generate actionable quota-saving prescriptions and behavior summaries from local historical metrics and optional structural transcript metadata. Focuses on diagnosing quota-burning antipatterns (long-session snowball, heavy model mismatch, Thinking downgrade opportunity, KV cache inefficiency, peak burst 429s, and autonomous failure loops) with concrete cost-reduction advice and estimated savings. Boundary: unlike analyze_token_usage (which returns raw/aggregated token counts and time-series rollups), this tool focuses on prescriptive diagnostics and savings attribution. Returns healthy, recommendations, behavior_summary, executive_summary, locale, and transcript_structure.",
+    "Generate actionable quota-saving prescriptions and behavior summaries from local historical metrics and optional structural transcript metadata. Focuses on diagnosing quota-burning antipatterns (long-session snowball, heavy model mismatch, Thinking downgrade opportunity, KV cache inefficiency, peak burst 429s, autonomous failure loops, subagent model/context bloat, and Sonar background spend spikes) with concrete cost-reduction advice and estimated savings. Boundary: unlike analyze_token_usage (which returns raw/aggregated token counts and time-series rollups), this tool focuses on prescriptive diagnostics and savings attribution. Returns healthy, recommendations, behavior_summary, executive_summary, locale, and transcript_structure.",
     {
       window: z
         .enum(["24h", "7d"])

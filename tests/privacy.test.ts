@@ -456,4 +456,52 @@ describe("Privacy & Compliance Red Lines", () => {
     expect(serialized).not.toContain("credentials.ts");
     expect(serialized).not.toContain("secret-task-token-999");
   });
+
+  it("sanitizes v0.3.0 subagent/session_kind whitelist fields and rejects injected paths or emails", () => {
+    const salt = "0123456789abcdef0123456789abcdef";
+
+    const poisoned = sanitizeUsagePayload(
+      {
+        session_id: "child-conv-1",
+        parent_session_id: "11111111-2222-3333-4444-555555555555",
+        session_kind: "user_subagent",
+        subagent_type: "/Users/alice/secret-prompt/hacked",
+        requested_model_tier: "FLASH",
+      },
+      salt,
+    );
+    expect(poisoned.session_kind).toBe("user_subagent");
+    expect(poisoned.subagent_type).toBeNull();
+    expect(poisoned.requested_model_tier).toBe("flash");
+    expect(poisoned.parent_session_hash).toMatch(/^[a-f0-9]{12}$/);
+    expect(JSON.stringify(poisoned)).not.toContain("11111111-2222");
+    expect(JSON.stringify(poisoned)).not.toContain("alice");
+
+    const valid = sanitizeUsagePayload(
+      {
+        session_id: "child-conv-2",
+        parent_session_hash: "abcdef123456",
+        session_kind: "agy_checkpoint",
+        subagent_type: "senior-cua-engineer",
+        requested_model_tier: "omitted",
+      },
+      salt,
+    );
+    expect(valid.session_kind).toBe("agy_checkpoint");
+    expect(valid.parent_session_hash).toBe("abcdef123456");
+    expect(valid.subagent_type).toBe("senior-cua-engineer");
+    expect(valid.requested_model_tier).toBe("omitted");
+
+    const invalidEnum = sanitizeUsagePayload(
+      {
+        session_kind: "arbitrary_evil_kind",
+        subagent_type: "alice@corp.com",
+        requested_model_tier: "gpt-99-secret",
+      },
+      salt,
+    );
+    expect(invalidEnum.session_kind).toBeNull();
+    expect(invalidEnum.subagent_type).toBeNull();
+    expect(invalidEnum.requested_model_tier).toBeNull();
+  });
 });
