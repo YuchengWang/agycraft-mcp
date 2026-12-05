@@ -1,0 +1,51 @@
+name: Sync Bundled Snapshots
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch latest snapshots from modelcraft-data
+        run: |
+          BASE_URL="https://raw.githubusercontent.com/YuchengWang/modelcraft-data/main/data/v1"
+          FILES="channels.json chronicle.json diagnosis.json models.json quotas.json status.json updates.json"
+          for file in $FILES; do
+            tmp_file=$(mktemp)
+            if curl -fsSL --retry 3 "${BASE_URL}/${file}" -o "$tmp_file"; then
+              if node -e "const fs = require('fs'); const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf8')); if (!data || typeof data !== 'object') process.exit(1);" "$tmp_file"; then
+                mv "$tmp_file" "snapshots/${file}"
+                echo "Synced snapshots/${file}"
+              else
+                rm -f "$tmp_file"
+                echo "Skipped invalid JSON for ${file}" >&2
+                exit 1
+              fi
+            else
+              rm -f "$tmp_file"
+              echo "Failed to fetch ${file}" >&2
+              exit 1
+            fi
+          done
+
+      - name: Create Pull Request if snapshots changed
+        uses: peter-evans/create-pull-request@v7
+        with:
+          commit-message: "chore(snapshots): sync bundled snapshots from modelcraft-data"
+          title: "chore(snapshots): sync bundled snapshots"
+          body: |
+            Automated daily sync of bundled offline fallback snapshots from `YuchengWang/modelcraft-data`.
+          branch: chore/sync-snapshots
+          delete-branch: true
+          add-paths: |
+            snapshots/*.json

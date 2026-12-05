@@ -246,6 +246,7 @@ export interface StatusSnapshot {
     gemini_cli?: string | Record<string, unknown> | null;
     google_genai_pypi?: string | Record<string, unknown> | null;
     agy_cli_script?: string | Record<string, unknown> | null;
+    agycraft_mcp?: string | Record<string, unknown> | null;
   };
   sources_checked: Array<string | Record<string, unknown>>;
 }

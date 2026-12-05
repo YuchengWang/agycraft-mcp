@@ -2,7 +2,10 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SnapshotClient } from "../src/remote/snapshot-client.js";
+import {
+  DEFAULT_DATA_URLS,
+  SnapshotClient,
+} from "../src/remote/snapshot-client.js";
 import type { SnapshotName } from "../src/types.js";
 
 describe("SnapshotClient", () => {
@@ -214,5 +217,49 @@ describe("SnapshotClient", () => {
     expect(res.data.models.some((m) => m.provider === "anthropic")).toBe(true);
     expect(res.data.providers.some((p) => (typeof p === "string" ? p : p.id) === "anthropic")).toBe(true);
     expect(res.data.normalization_rules?.enum_mappings).toBeDefined();
+  });
+
+  it("falls back across DEFAULT_DATA_URLS in order and records hit source_url", async () => {
+    const attempted: string[] = [];
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      attempted.push(url);
+      if (url.startsWith(DEFAULT_DATA_URLS[0])) {
+        throw new Error("jsDelivr timeout");
+      }
+      if (url.startsWith(DEFAULT_DATA_URLS[1])) {
+        return new Response("Not Found", { status: 404 });
+      }
+      return new Response(
+        JSON.stringify({
+          schema_version: "1.0.0",
+          generated_at: "2026-12-05T00:00:00Z",
+          overall_status: "operational",
+          surfaces: [],
+          active_incidents: [],
+          latest_versions: { agycraft_mcp: "0.2.6" },
+          sources_checked: [],
+        }),
+        { status: 200, headers: { etag: '"raw-etag"' } },
+      );
+    };
+
+    const client = new SnapshotClient({ cacheDir, fetchFn: mockFetch });
+    const res = await client.get("status");
+
+    expect(attempted).toEqual([
+      `${DEFAULT_DATA_URLS[0]}/status.json`,
+      `${DEFAULT_DATA_URLS[1]}/status.json`,
+      `${DEFAULT_DATA_URLS[2]}/status.json`,
+    ]);
+    expect(res.source).toBe("remote");
+    expect(res.source_url).toBe(`${DEFAULT_DATA_URLS[2]}/status.json`);
+    expect(res.data.latest_versions.agycraft_mcp).toBe("0.2.6");
+
+    // Subsequent TTL cache hit preserves source_url without hitting network
+    const cachedRes = await client.get("status");
+    expect(cachedRes.source).toBe("cache");
+    expect(cachedRes.source_url).toBe(`${DEFAULT_DATA_URLS[2]}/status.json`);
+    expect(attempted).toHaveLength(3);
   });
 });

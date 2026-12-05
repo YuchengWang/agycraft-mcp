@@ -23,6 +23,69 @@ export function getPackageVersion(): string {
   return cachedPkgVersion;
 }
 
+export const DOCS_BASE_URL = "https://yuchengwang.github.io/modelcraft-data";
+
+export interface AgycraftUpdateNotice {
+  current_version: string;
+  latest_version: string;
+  update_available: true;
+  message: string;
+}
+
+function parseSemverTuple(raw: string): { major: number; minor: number; patch: number; pre: string } | null {
+  const cleaned = raw.trim().replace(/^v/i, "");
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/.exec(cleaned);
+  if (!match) {
+    return null;
+  }
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    pre: match[4] ?? "",
+  };
+}
+
+export function isNewerSemver(latest: string, current: string): boolean {
+  const l = parseSemverTuple(latest);
+  const c = parseSemverTuple(current);
+  if (!l || !c) {
+    return false;
+  }
+  if (l.major !== c.major) return l.major > c.major;
+  if (l.minor !== c.minor) return l.minor > c.minor;
+  if (l.patch !== c.patch) return l.patch > c.patch;
+  // Stable release is newer than a prerelease of the same version
+  if (!l.pre && c.pre) return true;
+  if (l.pre && !c.pre) return false;
+  return l.pre > c.pre;
+}
+
+export function checkAgycraftUpdate(
+  latestVersions: unknown,
+  currentVersion = getPackageVersion(),
+): AgycraftUpdateNotice | null {
+  if (!latestVersions || typeof latestVersions !== "object") {
+    return null;
+  }
+  const raw = (latestVersions as Record<string, unknown>).agycraft_mcp;
+  let latestStr: string | null = null;
+  if (typeof raw === "string") {
+    latestStr = raw.trim().replace(/^v/i, "");
+  } else if (raw && typeof raw === "object" && typeof (raw as Record<string, unknown>).latest === "string") {
+    latestStr = ((raw as Record<string, unknown>).latest as string).trim().replace(/^v/i, "");
+  }
+  if (!latestStr || !isNewerSemver(latestStr, currentVersion)) {
+    return null;
+  }
+  return {
+    current_version: currentVersion,
+    latest_version: latestStr,
+    update_available: true,
+    message: `Update available: ${currentVersion} -> ${latestStr} (run npx -y agycraft-mcp@latest)`,
+  };
+}
+
 export function getConfigDir(): string {
   const override = process.env.AGYCRAFT_CONFIG_DIR;
   if (override && override.trim().length > 0) {

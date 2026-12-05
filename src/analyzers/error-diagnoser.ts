@@ -23,6 +23,9 @@ import {
   resolveErrorAuthChannel,
   type AuthChannelAnalysis,
 } from "./channel-diagnosis.js";
+import { DOCS_BASE_URL } from "../paths.js";
+
+export { DOCS_BASE_URL };
 
 export interface DiagnosisResult {
   matched: boolean;
@@ -104,7 +107,7 @@ const BUILTIN_RULES: PatternRule[] = [
       dont_dos: [
         "Do NOT hammer retry in a tight loop while capped.",
       ],
-      deep_link: "https://modelcraft.dev/fix/quota/weekly-cap",
+      deep_link: `${DOCS_BASE_URL}/fix/quota/weekly-cap`,
     },
   },
   {
@@ -138,7 +141,7 @@ const BUILTIN_RULES: PatternRule[] = [
         "Do NOT hammer retry in a tight loop — repeated 429 bursts can trigger automated abuse cooldowns.",
         "Do NOT rotate multiple personal API keys to bypass free-tier limits.",
       ],
-      deep_link: "https://modelcraft.dev/fix/quota/429-desync",
+      deep_link: `${DOCS_BASE_URL}/fix/quota/429-desync`,
     },
   },
   {
@@ -188,7 +191,7 @@ const BUILTIN_RULES: PatternRule[] = [
       dont_dos: [
         "Do NOT switch to an unrelated personal API key to work around a disabled project API.",
       ],
-      deep_link: "https://modelcraft.dev/fix/auth/gcp-vertex-api-disabled",
+      deep_link: `${DOCS_BASE_URL}/fix/auth/gcp-vertex-api-disabled`,
     },
   },
   {
@@ -235,7 +238,7 @@ const BUILTIN_RULES: PatternRule[] = [
       dont_dos: [
         "Do NOT read, print, or paste raw service account JSON keys or OAuth refresh tokens.",
       ],
-      deep_link: "https://modelcraft.dev/fix/auth/gcp-adc-expired",
+      deep_link: `${DOCS_BASE_URL}/fix/auth/gcp-adc-expired`,
     },
   },
   {
@@ -282,7 +285,7 @@ const BUILTIN_RULES: PatternRule[] = [
       dont_dos: [
         "Do NOT grant `roles/owner` when `roles/aiplatform.user` is sufficient.",
       ],
-      deep_link: "https://modelcraft.dev/fix/auth/gcp-vertex-iam-or-location",
+      deep_link: `${DOCS_BASE_URL}/fix/auth/gcp-vertex-iam-or-location`,
     },
   },
   {
@@ -323,7 +326,7 @@ const BUILTIN_RULES: PatternRule[] = [
       dont_dos: [
         "Do NOT attempt to bypass corporate VPC Service Controls with unapproved proxies or personal projects.",
       ],
-      deep_link: "https://modelcraft.dev/fix/network/gcp-vpc-sc-blocked",
+      deep_link: `${DOCS_BASE_URL}/fix/network/gcp-vpc-sc-blocked`,
     },
   },
   {
@@ -359,7 +362,7 @@ const BUILTIN_RULES: PatternRule[] = [
         "Do NOT paste OAuth tokens or API keys into public issue trackers or MCP logs.",
         "Do NOT mix Vertex AI GOOGLE_CLOUD_PROJECT with AI Studio GEMINI_API_KEY in the same shell.",
       ],
-      deep_link: "https://modelcraft.dev/fix/auth/403-auth-mismatch",
+      deep_link: `${DOCS_BASE_URL}/fix/auth/403-auth-mismatch`,
     },
   },
   {
@@ -388,11 +391,11 @@ const BUILTIN_RULES: PatternRule[] = [
       commands: [
         { label: "Check context hygiene & .geminiignore", os: "all", command: "npx agycraft-mcp doctor" },
       ],
-      verify_command: "curl -sI https://modelcraft.dev/data/v1/status.json | head -n 1",
+      verify_command: "npx -y agycraft-mcp@latest preflight",
       dont_dos: [
         "Do NOT keep retrying massive 500k+ token prompts on 504 without compacting context first.",
       ],
-      deep_link: "https://modelcraft.dev/fix/capacity/503-504-stall",
+      deep_link: `${DOCS_BASE_URL}/fix/capacity/503-504-stall`,
     },
   },
   {
@@ -428,7 +431,7 @@ const BUILTIN_RULES: PatternRule[] = [
         "Do NOT log debug text to stdout in stdio MCP servers — stdout is reserved for JSON-RPC frames.",
         "Do NOT set both `url` and `httpUrl` on the same MCP server entry.",
       ],
-      deep_link: "https://modelcraft.dev/fix/mcp/mcp-disconnected",
+      deep_link: `${DOCS_BASE_URL}/fix/mcp/mcp-disconnected`,
     },
   },
   {
@@ -458,11 +461,11 @@ const BUILTIN_RULES: PatternRule[] = [
         { label: "Configure Node extra CA bundle", os: "unix", command: "export NODE_EXTRA_CA_CERTS=/path/to/corporate-ca.pem" },
         { label: "Verify SSL & proxy setup", os: "all", command: "npx agycraft-mcp doctor" },
       ],
-      verify_command: "node -e \"fetch('https://modelcraft.dev/data/v1/status.json').then(r => console.log(r.status))\"",
+      verify_command: "npx -y agycraft-mcp@latest preflight",
       dont_dos: [
         "Do NOT permanently set `NODE_TLS_REJECT_UNAUTHORIZED=0` — it disables all TLS verification.",
       ],
-      deep_link: "https://modelcraft.dev/fix/network/ssl-proxy",
+      deep_link: `${DOCS_BASE_URL}/fix/network/ssl-proxy`,
     },
   },
   {
@@ -495,7 +498,7 @@ const BUILTIN_RULES: PatternRule[] = [
       dont_dos: [
         "Do NOT manually reconstruct or strip unknown fields from model `parts` during multi-turn tool calling.",
       ],
-      deep_link: "https://modelcraft.dev/fix/protocol/function-calling-state",
+      deep_link: `${DOCS_BASE_URL}/fix/protocol/function-calling-state`,
     },
   },
   {
@@ -528,7 +531,7 @@ const BUILTIN_RULES: PatternRule[] = [
       dont_dos: [
         "Do NOT pass unconstrained TypeScript ASTs or OpenAPI specs directly as `response_schema`.",
       ],
-      deep_link: "https://modelcraft.dev/fix/protocol/structured-output-schema",
+      deep_link: `${DOCS_BASE_URL}/fix/protocol/structured-output-schema`,
     },
   },
 ];
@@ -700,7 +703,7 @@ export function diagnoseError(options: {
         "Error text did not match the 5 primary fault domains (quota, auth, capacity, mcp, network) or protocol signatures.",
       steps: [
         "Run `npx agycraft-mcp doctor` to inspect local config syntax, auth env booleans, and proxy settings.",
-        "Check https://modelcraft.dev/fix for the latest community-verified troubleshooting guides.",
+        `Check ${DOCS_BASE_URL}/fix for the latest community-verified troubleshooting guides.`,
       ],
       commands: [
         { label: "Run local preflight doctor", os: "all", command: "npx agycraft-mcp doctor" },
@@ -709,7 +712,7 @@ export function diagnoseError(options: {
       dont_dos: [
         "Do NOT paste raw API keys, OAuth tokens, or private code when asking for help.",
       ],
-      deep_link: "https://modelcraft.dev/fix",
+      deep_link: `${DOCS_BASE_URL}/fix`,
       official_source_url: "https://aistudio.google.com/docs/troubleshooting",
       upstream_status: upstreamStatus,
       extracted_signals: signals,
@@ -787,7 +790,7 @@ export function diagnoseError(options: {
       verify_command: chosen.verify_command,
       dont_dos: chosen.dont_dos,
       deep_link: chosen.deep_link.startsWith("/")
-        ? `https://modelcraft.dev${chosen.deep_link}`
+        ? `${DOCS_BASE_URL}${chosen.deep_link}`
         : chosen.deep_link,
       official_source_url: chosen.official_source_url ?? null,
       upstream_status: upstreamStatus,

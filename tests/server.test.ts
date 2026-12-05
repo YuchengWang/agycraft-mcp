@@ -7,6 +7,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createAgycraftServer } from "../src/server.js";
 import { SnapshotClient } from "../src/remote/snapshot-client.js";
 import { appendUsageRecord, resetSaltCache } from "../src/collectors/agy-hook.js";
+import { DOCS_BASE_URL } from "../src/paths.js";
 
 describe("MCP Server (5 tools end-to-end)", () => {
   let tempDir: string;
@@ -88,7 +89,7 @@ describe("MCP Server (5 tools end-to-end)", () => {
     });
     const diagJson = JSON.parse((diag.content as Array<{ text: string }>)[0]!.text);
     expect(diagJson.domain).toBe("quota");
-    expect(diagJson.deep_link).toContain("modelcraft.dev/fix/");
+    expect(diagJson.deep_link).toContain(`${DOCS_BASE_URL}/fix/`);
     expect(diagJson.official_source_url).toMatch(/^https:\/\//);
 
     const guide = await client.callTool({
@@ -106,8 +107,56 @@ describe("MCP Server (5 tools end-to-end)", () => {
     });
     const statusJson = JSON.parse((status.content as Array<{ text: string }>)[0]!.text);
     expect(statusJson.overall_status).toBe("operational");
+    expect(statusJson.dashboard_url).toBe(DOCS_BASE_URL);
     expect(statusJson.countdown.timezone).toBe("Asia/Shanghai");
     expect(statusJson.official_source_urls.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("get_ecosystem_status surfaces update_notice when remote status.json has newer agycraft_mcp", async () => {
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/status.json")) {
+        return new Response(
+          JSON.stringify({
+            schema_version: "1.0.0",
+            generated_at: "2026-12-05T00:00:00Z",
+            overall_status: "operational",
+            surfaces: [],
+            active_incidents: [],
+            latest_versions: { agycraft_mcp: "99.0.0" },
+            sources_checked: [],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const updateServer = createAgycraftServer({
+      snapshotClient: new SnapshotClient({
+        cacheDir: join(tempDir, "update-cache"),
+        fetchFn: mockFetch,
+      }),
+      usageLogPath: join(tempDir, "missing-usage.jsonl"),
+      geminiOtelPath: join(tempDir, "missing-otel.jsonl"),
+    });
+
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    const c = new Client({ name: "update-test-client", version: "0.1.0" });
+    await Promise.all([updateServer.connect(st), c.connect(ct)]);
+    try {
+      const res = await c.callTool({
+        name: "get_ecosystem_status",
+        arguments: { plan: "pro" },
+      });
+      const json = JSON.parse((res.content as Array<{ text: string }>)[0]!.text);
+      expect(json.update_notice).toBeDefined();
+      expect(json.update_notice.update_available).toBe(true);
+      expect(json.update_notice.latest_version).toBe("99.0.0");
+      expect(json.update_notice.message).toContain("npx -y agycraft-mcp@latest");
+    } finally {
+      await c.close();
+    }
   });
 
   it("falls back to transcript_activity_fallback when usage.jsonl & telemetry_stats.jsonl have 0 records", async () => {

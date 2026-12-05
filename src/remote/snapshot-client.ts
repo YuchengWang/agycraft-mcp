@@ -8,7 +8,11 @@ import type {
   SnapshotName,
 } from "../types.js";
 
-const DEFAULT_DATA_URL = "https://modelcraft.dev/data/v1";
+export const DEFAULT_DATA_URLS = [
+  "https://cdn.jsdelivr.net/gh/YuchengWang/modelcraft-data@main/data/v1",
+  "https://yuchengwang.github.io/modelcraft-data/data/v1",
+  "https://raw.githubusercontent.com/YuchengWang/modelcraft-data/main/data/v1",
+] as const;
 
 const TTL_MS: Record<SnapshotName, number> = {
   status: 5 * 60 * 1000,
@@ -24,11 +28,13 @@ interface CacheMeta {
   etag: string | null;
   fetched_at_ms: number;
   pkg_version?: string;
+  source_url?: string;
 }
 
 export interface SnapshotFetchResult<T> {
   data: T;
   source: "remote" | "cache" | "bundled_fallback";
+  source_url?: string;
 }
 
 export interface SnapshotClientOptions {
@@ -136,12 +142,12 @@ function isCachedNewerThanBundled(cachedData: unknown, bundledData: unknown): bo
 /**
  * One-way read-only snapshot client.
  * PRIVACY RED LINE:
- * - Only performs GET requests to public static JSON at MODELCRAFT_DATA_URL (default https://modelcraft.dev/data/v1).
+ * - Only performs GET requests to public static JSON at AGYCRAFT_DATA_URL / MODELCRAFT_DATA_URL (or DEFAULT_DATA_URLS).
  * - NEVER sends user identifiers, telemetry, query params, cookies, or authorization headers.
  * - NEVER contacts Google/AGY internal endpoints.
  */
 export class SnapshotClient {
-  private readonly baseUrl: string;
+  private readonly baseUrls: string[];
   private readonly cacheDir: string;
   private readonly snapshotsDir: string;
   private readonly fetchFn: typeof fetch;
@@ -150,11 +156,13 @@ export class SnapshotClient {
   private readonly pkgVersion: string;
 
   constructor(options?: SnapshotClientOptions) {
-    const envUrl = process.env.MODELCRAFT_DATA_URL?.trim();
-    this.baseUrl = (options?.baseUrl || envUrl || DEFAULT_DATA_URL).replace(
-      /\/+$/,
-      "",
-    );
+    const envUrl =
+      process.env.AGYCRAFT_DATA_URL?.trim() ||
+      process.env.MODELCRAFT_DATA_URL?.trim();
+    const explicitUrl = options?.baseUrl?.trim() || envUrl;
+    this.baseUrls = explicitUrl
+      ? [explicitUrl.replace(/\/+$/, "")]
+      : [...DEFAULT_DATA_URLS];
     this.cacheDir = options?.cacheDir ?? getCacheDir();
     this.snapshotsDir = options?.snapshotsDir ?? getSnapshotsDir();
     this.fetchFn = options?.fetchFn ?? globalThis.fetch;
@@ -176,7 +184,11 @@ export class SnapshotClient {
     const now = Date.now();
 
     if (cached && versionMatches && now - cached.meta.fetched_at_ms < ttl) {
-      return { data: cached.data, source: "cache" };
+      return {
+        data: cached.data,
+        source: "cache",
+        ...(cached.meta.source_url ? { source_url: cached.meta.source_url } : {}),
+      };
     }
 
     if (!this.offlineOnly) {
@@ -186,6 +198,7 @@ export class SnapshotClient {
         cacheFile,
         metaFile,
         versionMatches ? (cached?.data ?? null) : null,
+        versionMatches ? (cached?.meta.source_url ?? null) : null,
       );
       if (remoteResult) {
         return remoteResult;
@@ -194,7 +207,11 @@ export class SnapshotClient {
 
     const fallback = await this.readBundledFallback<SnapshotMap[K]>(name);
     if (cached && versionMatches && isCachedNewerThanBundled(cached.data, fallback)) {
-      return { data: cached.data, source: "cache" };
+      return {
+        data: cached.data,
+        source: "cache",
+        ...(cached.meta.source_url ? { source_url: cached.meta.source_url } : {}),
+      };
     }
 
     return { data: fallback, source: "bundled_fallback" };
@@ -222,6 +239,7 @@ export class SnapshotClient {
     metaFile: string,
     data: T,
     etag: string | null,
+    sourceUrl?: string,
   ): Promise<void> {
     try {
       await mkdir(this.cacheDir, { recursive: true });
@@ -229,6 +247,7 @@ export class SnapshotClient {
         etag,
         fetched_at_ms: Date.now(),
         pkg_version: this.pkgVersion,
+        ...(sourceUrl ? { source_url: sourceUrl } : {}),
       };
       await Promise.all([
         writeFile(cacheFile, JSON.stringify(data), "utf8"),
@@ -245,56 +264,61 @@ export class SnapshotClient {
     cacheFile: string,
     metaFile: string,
     cachedData: T | null,
+    cachedSourceUrl: string | null,
   ): Promise<SnapshotFetchResult<T> | null> {
-    const url = `${this.baseUrl}/${name}.json`;
-    const headers: Record<string, string> = {
-      Accept: "application/json",
-    };
-    if (etag) {
-      headers["If-None-Match"] = etag;
+    for (const baseUrl of this.baseUrls) {
+      const url = `${baseUrl}/${name}.json`;
+      const headers: Record<string, string> = {
+        Accept: "application/json",
+      };
+      if (etag && (!cachedSourceUrl || cachedSourceUrl === url)) {
+        headers["If-None-Match"] = etag;
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+
+      try {
+        const resp = await this.fetchFn(url, {
+          method: "GET",
+          headers,
+          signal: controller.signal,
+        });
+
+        if (resp.status === 304 && cachedData !== null) {
+          await this.writeCache(cacheFile, metaFile, cachedData, etag, url);
+          return { data: cachedData, source: "cache", source_url: url };
+        }
+
+        if (!resp.ok) {
+          continue;
+        }
+
+        let data = (await resp.json()) as T;
+        if (name === "models") {
+          const modelsData = data as unknown as ModelsSnapshot;
+          if (!modelsData || !Array.isArray(modelsData.models) || modelsData.models.length === 0) {
+            continue;
+          }
+          try {
+            const fallback = await this.readBundledFallback<ModelsSnapshot>("models");
+            data = mergeModelsSnapshotWithFallback(modelsData, fallback) as unknown as T;
+          } catch {
+            // Proceed with remote models snapshot if bundled fallback is unavailable
+          }
+        }
+
+        const newEtag = resp.headers.get("etag");
+        await this.writeCache(cacheFile, metaFile, data, newEtag, url);
+        return { data, source: "remote", source_url: url };
+      } catch {
+        continue;
+      } finally {
+        clearTimeout(timer);
+      }
     }
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-
-    try {
-      const resp = await this.fetchFn(url, {
-        method: "GET",
-        headers,
-        signal: controller.signal,
-      });
-
-      if (resp.status === 304 && cachedData !== null) {
-        await this.writeCache(cacheFile, metaFile, cachedData, etag);
-        return { data: cachedData, source: "cache" };
-      }
-
-      if (!resp.ok) {
-        return null;
-      }
-
-      let data = (await resp.json()) as T;
-      if (name === "models") {
-        const modelsData = data as unknown as ModelsSnapshot;
-        if (!modelsData || !Array.isArray(modelsData.models) || modelsData.models.length === 0) {
-          return null;
-        }
-        try {
-          const fallback = await this.readBundledFallback<ModelsSnapshot>("models");
-          data = mergeModelsSnapshotWithFallback(modelsData, fallback) as unknown as T;
-        } catch {
-          // Proceed with remote models snapshot if bundled fallback is unavailable
-        }
-      }
-
-      const newEtag = resp.headers.get("etag");
-      await this.writeCache(cacheFile, metaFile, data, newEtag);
-      return { data, source: "remote" };
-    } catch {
-      return null;
-    } finally {
-      clearTimeout(timer);
-    }
+    return null;
   }
 
   private async readBundledFallback<T>(name: SnapshotName): Promise<T> {

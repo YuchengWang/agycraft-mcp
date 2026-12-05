@@ -10,7 +10,7 @@ import {
   loadBundledChannelRegistry,
 } from "../collectors/channel-registry.js";
 import { getLocalizedBehavior, resolveLocale } from "../i18n.js";
-import { getSnapshotsDir } from "../paths.js";
+import { checkAgycraftUpdate, getCacheDir, getPackageVersion, getSnapshotsDir } from "../paths.js";
 import { analyzeTranscriptStructure } from "../collectors/transcript-meta.js";
 import { evaluateSessionLifecycle } from "../analyzers/session-lifecycle.js";
 import {
@@ -31,6 +31,7 @@ import type {
   ChannelsSnapshot,
   ModelEntry,
   ModelsSnapshot,
+  StatusSnapshot,
 } from "../types.js";
 
 const execFileAsync = promisify(execFile);
@@ -81,6 +82,9 @@ export interface DoctorOptions {
   channels?: ChannelsSnapshot | ChannelRegistry;
   nowMs?: number;
   lang?: string;
+  cacheDir?: string;
+  pkgVersion?: string;
+  statusSnapshot?: StatusSnapshot;
 }
 
 export interface DoctorCostOptions {
@@ -167,6 +171,25 @@ async function loadOfflineModelsSnapshot(
   } catch {
     return { models: [] };
   }
+}
+
+async function loadCachedOrBundledStatusSnapshot(
+  cacheDir?: string,
+  snapshotsDir?: string,
+): Promise<StatusSnapshot | null> {
+  const candidates = [
+    join(cacheDir ?? getCacheDir(), "status.json"),
+    join(snapshotsDir ?? getSnapshotsDir(), "status.json"),
+  ];
+  for (const filePath of candidates) {
+    try {
+      const raw = await readFile(filePath, "utf8");
+      return JSON.parse(raw) as StatusSnapshot;
+    } catch {
+      continue;
+    }
+  }
+  return null;
 }
 
 function formatChannelSummaryText(winSummary: RollupWindowCostSummary): string {
@@ -795,7 +818,28 @@ export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> 
     }
   }
 
-  // 9. Safety guardrail check
+  // 9. Self-update check (offline cached/bundled status.json)
+  const statusSnap =
+    options?.statusSnapshot ??
+    (await loadCachedOrBundledStatusSnapshot(options?.cacheDir, options?.snapshotsDir));
+  if (statusSnap?.latest_versions) {
+    const updateNotice = checkAgycraftUpdate(
+      statusSnap.latest_versions,
+      options?.pkgVersion ?? getPackageVersion(),
+    );
+    if (updateNotice) {
+      checks.push({
+        id: "agycraft_mcp_update",
+        category: "runtime",
+        severity: "info",
+        title: `Update available: ${updateNotice.current_version} -> ${updateNotice.latest_version}`,
+        detail: `A newer version of agycraft-mcp (${updateNotice.latest_version}) is available (current: ${updateNotice.current_version}).`,
+        fix_hint: "Run `npx -y agycraft-mcp@latest` to use the latest version.",
+      });
+    }
+  }
+
+  // 10. Safety guardrail check
   checks.push({
     id: "git_safety_guardrail",
     category: "safety_guardrail",

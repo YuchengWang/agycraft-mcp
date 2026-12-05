@@ -13,8 +13,10 @@ import {
   runPreflight,
   formatPreflightReport,
   resolvePreflightStatusUrl,
+  resolvePreflightStatusUrls,
 } from "../src/cli/preflight.js";
 import { buildSetupInstructions } from "../src/cli/setup.js";
+import { DEFAULT_DATA_URLS } from "../src/remote/snapshot-client.js";
 import { clearLocalData } from "../src/cli/clear-local-data.js";
 import { getPackageVersion, getSnapshotsDir } from "../src/paths.js";
 import { computeModelsFingerprint } from "../src/storage/rollups.js";
@@ -80,7 +82,7 @@ describe("CLI commands (doctor, setup, clear-local-data)", () => {
   it("setup returns non-destructive opt-in instructions with logPrompts: false", () => {
     const text = buildSetupInstructions();
     expect(text).toContain("agycraft-mcp");
-    expect(text).toContain("agy mcp add agycraft npx -y agycraft-mcp");
+    expect(text).toContain("agy mcp add agycraft npx -y agycraft-mcp@latest");
     expect(text).toContain("~/.gemini/config/hooks.json");
     expect(text).toContain('"PostInvocation"');
     expect(text).toContain('"logPrompts": false');
@@ -110,10 +112,10 @@ describe("CLI commands (doctor, setup, clear-local-data)", () => {
     const text = buildSetupInstructions();
     expect(text).toContain("AGYCRAFT_CONFIG_DIR");
     expect(text).toContain(
-      "gemini mcp add --scope project --env AGYCRAFT_CONFIG_DIR=./sandbox_repo/.agycraft agycraft npx -y agycraft-mcp",
+      "gemini mcp add --scope project --env AGYCRAFT_CONFIG_DIR=./sandbox_repo/.agycraft agycraft npx -y agycraft-mcp@latest",
     );
     expect(text).toContain(
-      "agy mcp add --env AGYCRAFT_CONFIG_DIR=./sandbox_repo/.agycraft agycraft npx -y agycraft-mcp",
+      "agy mcp add --env AGYCRAFT_CONFIG_DIR=./sandbox_repo/.agycraft agycraft npx -y agycraft-mcp@latest",
     );
     expect(text).toContain("proceed-in-sandbox");
     expect(text).toContain("top-level settings.json");
@@ -130,7 +132,7 @@ describe("CLI commands (doctor, setup, clear-local-data)", () => {
     expect(parsed.mcpServers.agycraft.toolPermission).toBeUndefined();
   });
 
-  it("preflight resolves MODELCRAFT_STATUS_URL and MODELCRAFT_DATA_URL", () => {
+  it("preflight resolves MODELCRAFT_STATUS_URL, AGYCRAFT_DATA_URL, MODELCRAFT_DATA_URL, and multi-source defaults", () => {
     expect(
       resolvePreflightStatusUrl({
         env: { MODELCRAFT_STATUS_URL: "https://custom.local/status.json" },
@@ -138,9 +140,17 @@ describe("CLI commands (doctor, setup, clear-local-data)", () => {
     ).toBe("https://custom.local/status.json");
     expect(
       resolvePreflightStatusUrl({
+        env: { AGYCRAFT_DATA_URL: "http://127.0.0.1:4321/data/v1/" },
+      }),
+    ).toBe("http://127.0.0.1:4321/data/v1/status.json");
+    expect(
+      resolvePreflightStatusUrl({
         env: { MODELCRAFT_DATA_URL: "http://127.0.0.1:4321/data/v1/" },
       }),
     ).toBe("http://127.0.0.1:4321/data/v1/status.json");
+    expect(resolvePreflightStatusUrls({ env: {} })).toEqual(
+      DEFAULT_DATA_URLS.map((u) => `${u}/status.json`),
+    );
   });
 
   it("preflight returns exit_code 0 when operational and exit_code 1 on incidents, 429/503, degraded surface, or fetch failure", async () => {
@@ -191,6 +201,49 @@ describe("CLI commands (doctor, setup, clear-local-data)", () => {
     expect(errRes.ok).toBe(false);
     expect(errRes.exit_code).toBe(1);
     expect(errRes.error).toContain("network timeout");
+
+    // Multi-source fallback in preflight
+    const seenUrls: string[] = [];
+    const fallbackFetch: typeof fetch = async (input) => {
+      const u = String(input);
+      seenUrls.push(u);
+      if (u.startsWith(DEFAULT_DATA_URLS[0])) {
+        return new Response("Bad Gateway", { status: 502 });
+      }
+      return okFetch(input);
+    };
+    const fallbackRes = await runPreflight({ fetchFn: fallbackFetch, env: {} });
+    expect(fallbackRes.ok).toBe(true);
+    expect(fallbackRes.url).toBe(`${DEFAULT_DATA_URLS[1]}/status.json`);
+    expect(seenUrls).toEqual([
+      `${DEFAULT_DATA_URLS[0]}/status.json`,
+      `${DEFAULT_DATA_URLS[1]}/status.json`,
+    ]);
+  });
+
+  it("doctor emits non-intrusive info update check when cached status.json has newer agycraft_mcp version", async () => {
+    const report = await runDoctor({
+      cwd: tempDir,
+      homeDir: tempDir,
+      env: {},
+      mcpConfigPaths: [],
+      settingsJsonPaths: [],
+      skipBinaryChecks: true,
+      pkgVersion: "0.2.5",
+      statusSnapshot: {
+        schema_version: "1.0.0",
+        generated_at: "2026-12-05T00:00:00Z",
+        overall_status: "operational",
+        surfaces: [],
+        active_incidents: [],
+        latest_versions: { agycraft_mcp: "0.2.6" },
+        sources_checked: [],
+      },
+    });
+    const updateCheck = report.checks.find((c) => c.id === "agycraft_mcp_update");
+    expect(updateCheck?.severity).toBe("info");
+    expect(updateCheck?.title).toContain("0.2.5 -> 0.2.6");
+    expect(updateCheck?.fix_hint).toContain("npx -y agycraft-mcp@latest");
   });
 
   it("doctor reports cold cost_summary info and hot grouped costs, deprecated model warn, and 429 preflight hint", async () => {

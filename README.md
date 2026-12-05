@@ -21,7 +21,7 @@ Privacy-first local MCP server & offline CLI doctor for **Antigravity (AGY)** an
 1. **Zero User Data Upload**: All token analysis, incremental rollup aggregation, structural transcript counting, and doctor checks run 100% locally.
 2. **Strict Numeric/Metadata Whitelist**: `~/.config/agycraft/usage.jsonl` only records `v`, `ts`, `provider`, `product`, `session_hash` (salted SHA-256), `model`, `input_tokens`, `cache_read_tokens`, `output_tokens`, `thinking_tokens`, `context_used_pct`, `tool_calls`, `turn_index`, `error_code`, `project_hash` (salted SHA-256 of `workspace_dir`/`cwd`), and `auth_mode`. Prompts, responses, source code, raw file paths, project names, and emails are **never** written or logged.
 3. **Zero Credential Inspection**: Credential files (`oauth_creds.json`, `application_default_credentials.json`) are checked via `existsSync` only — never read, parsed, or logged. Never reads secret env values or calls undocumented Google/AGY internal endpoints.
-4. **One-Way Read-Only Snapshots**: The only network request is a parameterless `GET` to `https://modelcraft.dev/data/v1/*.json` (configurable via `MODELCRAFT_DATA_URL`) with ETag caching and bundled offline fallback snapshots in `snapshots/`.
+4. **One-Way Read-Only Snapshots**: The only network request is a parameterless `GET` to public static JSON snapshots (`jsDelivr -> GitHub Pages -> GitHub Raw` multi-source fallback, configurable via `AGYCRAFT_DATA_URL` / `MODELCRAFT_DATA_URL`) with ETag caching and bundled offline fallback snapshots in `snapshots/`.
 5. **Zero Native Dependencies**: Pure TypeScript/JavaScript for Node 20+ (Node 22+ LTS recommended) — no `better-sqlite3` or C++ build steps.
 
 ## Quick Start (30 Seconds)
@@ -30,8 +30,8 @@ Privacy-first local MCP server & offline CLI doctor for **Antigravity (AGY)** an
 
 ```bash
 # Run directly with npx (no global install required)
-npx -y agycraft-mcp doctor
-npx -y agycraft-mcp preflight
+npx -y agycraft-mcp@latest doctor
+npx -y agycraft-mcp@latest preflight
 
 # Or install globally
 npm install -g agycraft-mcp
@@ -45,13 +45,13 @@ agycraft-mcp preflight
 
 ```bash
 # Antigravity CLI
-agy mcp add agycraft npx -y agycraft-mcp
+agy mcp add agycraft npx -y agycraft-mcp@latest
 
 # Gemini CLI (project-scoped)
-gemini mcp add --scope project agycraft npx -y agycraft-mcp
+gemini mcp add --scope project agycraft npx -y agycraft-mcp@latest
 ```
 
-*(For local dev testing against a local ModelCraft server: `agy mcp add --env MODELCRAFT_DATA_URL=http://127.0.0.1:4321/data/v1 agycraft agycraft-mcp`)*
+*(For local dev testing against a local ModelCraft server: `agy mcp add --env AGYCRAFT_DATA_URL=http://127.0.0.1:4321/data/v1 agycraft npx -y agycraft-mcp@latest`)*
 
 **Or JSON config (`~/.gemini/antigravity/mcp_config.json` / `~/.gemini/settings.json`):**
 
@@ -60,7 +60,7 @@ gemini mcp add --scope project agycraft npx -y agycraft-mcp
   "mcpServers": {
     "agycraft": {
       "command": "npx",
-      "args": ["-y", "agycraft-mcp"]
+      "args": ["-y", "agycraft-mcp@latest"]
     }
   }
 }
@@ -69,13 +69,13 @@ gemini mcp add --scope project agycraft npx -y agycraft-mcp
 ### 3. Optional: View Non-Destructive Telemetry Setup Snippets
 
 ```bash
-npx -y agycraft-mcp setup
+npx -y agycraft-mcp@latest setup
 ```
 
 ### 4. Clear All Local Data Anytime
 
 ```bash
-npx -y agycraft-mcp clear-local-data
+npx -y agycraft-mcp@latest clear-local-data
 ```
 
 ### 5. Project-Scoped Sandbox Isolation (`AGYCRAFT_CONFIG_DIR` & `AGYCRAFT_BRAIN_DIR`)
@@ -86,13 +86,13 @@ To evaluate `agycraft-mcp` in an isolated repo/sandbox with zero writes to `~/.c
 
 ```bash
 # Gemini CLI (supports --scope project)
-gemini mcp add --scope project --env AGYCRAFT_CONFIG_DIR=./sandbox_repo/.agycraft agycraft npx -y agycraft-mcp
+gemini mcp add --scope project --env AGYCRAFT_CONFIG_DIR=./sandbox_repo/.agycraft agycraft npx -y agycraft-mcp@latest
 
 # Antigravity CLI
-agy mcp add --env AGYCRAFT_CONFIG_DIR=./sandbox_repo/.agycraft agycraft npx -y agycraft-mcp
+agy mcp add --env AGYCRAFT_CONFIG_DIR=./sandbox_repo/.agycraft agycraft npx -y agycraft-mcp@latest
 
 # Shell sandbox isolation for CLI commands
-AGYCRAFT_CONFIG_DIR=./sandbox_repo/.agycraft AGYCRAFT_BRAIN_DIR=none npx -y agycraft-mcp doctor
+AGYCRAFT_CONFIG_DIR=./sandbox_repo/.agycraft AGYCRAFT_BRAIN_DIR=none npx -y agycraft-mcp@latest doctor
 ```
 
 **Or JSON config (`~/.gemini/settings.json` / `.gemini/settings.json`):**
@@ -102,7 +102,7 @@ AGYCRAFT_CONFIG_DIR=./sandbox_repo/.agycraft AGYCRAFT_BRAIN_DIR=none npx -y agyc
   "mcpServers": {
     "agycraft": {
       "command": "npx",
-      "args": ["-y", "agycraft-mcp"],
+      "args": ["-y", "agycraft-mcp@latest"],
       "env": {
         "AGYCRAFT_CONFIG_DIR": "./sandbox_repo/.agycraft"
       }

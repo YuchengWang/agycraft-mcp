@@ -45,7 +45,7 @@ function printPreflightHelp(): void {
       "",
       "Environment:",
       "  MODELCRAFT_STATUS_URL  Full URL override for status.json",
-      "  MODELCRAFT_DATA_URL    Base URL override (default: https://modelcraft.dev/data/v1)",
+      "  AGYCRAFT_DATA_URL      Base URL override (alias: MODELCRAFT_DATA_URL; default: multi-source jsDelivr -> GitHub Pages -> GitHub Raw)",
       "",
       "Exit codes:",
       "  0  overall_status is operational, no active_incidents, all surfaces operational, no 429/503 sources",

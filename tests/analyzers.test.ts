@@ -196,7 +196,7 @@ describe("Analyzers", () => {
       expect(res.commands.length).toBeGreaterThan(0);
       expect(res.verify_command.length).toBeGreaterThan(0);
       expect(res.dont_dos.length).toBeGreaterThan(0);
-      expect(res.deep_link).toMatch(/^https:\/\/modelcraft\.dev\/fix\//);
+      expect(res.deep_link).toMatch(/^https:\/\/yuchengwang\.github\.io\/modelcraft-data\/fix\//);
     }
   });
 

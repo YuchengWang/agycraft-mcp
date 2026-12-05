@@ -14,10 +14,10 @@ export function buildSetupInstructions(): string {
     "1. Register agycraft MCP Server:",
     "",
     "   Option A — Antigravity CLI (`agy`) one-liner:",
-    "     agy mcp add agycraft npx -y agycraft-mcp",
+    "     agy mcp add agycraft npx -y agycraft-mcp@latest",
     "",
     "   (Local dev testing against a local ModelCraft server):",
-    "     agy mcp add --env MODELCRAFT_DATA_URL=http://127.0.0.1:4321/data/v1 agycraft agycraft-mcp",
+    "     agy mcp add --env AGYCRAFT_DATA_URL=http://127.0.0.1:4321/data/v1 agycraft npx -y agycraft-mcp@latest",
     "",
     "   Option B — Antigravity IDE (~/.gemini/antigravity/mcp_config.json)",
     "   or Gemini CLI (~/.gemini/settings.json):",
@@ -27,7 +27,7 @@ export function buildSetupInstructions(): string {
         mcpServers: {
           agycraft: {
             command: "npx",
-            args: ["-y", "agycraft-mcp"],
+            args: ["-y", "agycraft-mcp@latest"],
           },
         },
       },
@@ -64,7 +64,7 @@ export function buildSetupInstructions(): string {
               hooks: [
                 {
                   type: "command",
-                  command: "npx -y agycraft-mcp record",
+                  command: "npx -y agycraft-mcp@latest record",
                   timeout: 3000,
                 },
               ],
@@ -90,9 +90,9 @@ export function buildSetupInstructions(): string {
     "",
     "   CLI one-liners:",
     "     Gemini CLI (supports --scope project):",
-    "       gemini mcp add --scope project --env AGYCRAFT_CONFIG_DIR=./sandbox_repo/.agycraft agycraft npx -y agycraft-mcp",
+    "       gemini mcp add --scope project --env AGYCRAFT_CONFIG_DIR=./sandbox_repo/.agycraft agycraft npx -y agycraft-mcp@latest",
     "     Antigravity CLI:",
-    "       agy mcp add --env AGYCRAFT_CONFIG_DIR=./sandbox_repo/.agycraft agycraft npx -y agycraft-mcp",
+    "       agy mcp add --env AGYCRAFT_CONFIG_DIR=./sandbox_repo/.agycraft agycraft npx -y agycraft-mcp@latest",
     "",
     "   Example sandboxed settings.json / mcp_config.json:",
     JSON.stringify(
@@ -100,7 +100,7 @@ export function buildSetupInstructions(): string {
         mcpServers: {
           agycraft: {
             command: "npx",
-            args: ["-y", "agycraft-mcp"],
+            args: ["-y", "agycraft-mcp@latest"],
             env: {
               AGYCRAFT_CONFIG_DIR: "./sandbox_repo/.agycraft",
             },
@@ -116,8 +116,8 @@ export function buildSetupInstructions(): string {
     "   write this field automatically; add it manually at the top level if needed.",
     "",
     "5. Verify & Clear Local Data Anytime:",
-    "   npx agycraft-mcp doctor",
-    "   npx agycraft-mcp preflight",
-    "   npx agycraft-mcp clear-local-data",
+    "   npx -y agycraft-mcp@latest doctor",
+    "   npx -y agycraft-mcp@latest preflight",
+    "   npx -y agycraft-mcp@latest clear-local-data",
   ].join("\n");
 }

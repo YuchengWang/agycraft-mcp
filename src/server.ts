@@ -33,6 +33,7 @@ import {
   resolveLocale,
 } from "./i18n.js";
 import type { AuthContext, AuthMode } from "./types.js";
+import { checkAgycraftUpdate, DOCS_BASE_URL, getPackageVersion } from "./paths.js";
 
 export interface ServerDependencies {
   snapshotClient?: SnapshotClient;
@@ -571,7 +572,7 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
                 ...report,
                 locale: effectiveLocale,
                 transcript_structure: transcriptMeta,
-                more_tips_url: "https://modelcraft.dev/quotas",
+                more_tips_url: `${DOCS_BASE_URL}/quotas`,
               },
               null,
               2,
@@ -585,7 +586,7 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
   // 3. diagnose_error
   server.tool(
     "diagnose_error",
-    "Diagnose AGY / Gemini CLI / API errors across 5 fault domains (quota, auth, capacity, mcp, network) plus Structured Output & Function Calling protocol issues. Cross-references local usage & upstream status to provide root cause, copyable fix commands, verify command, don't-dos, and a modelcraft.dev Deep Link.",
+    "Diagnose AGY / Gemini CLI / API errors across 5 fault domains (quota, auth, capacity, mcp, network) plus Structured Output & Function Calling protocol issues. Cross-references local usage & upstream status to provide root cause, copyable fix commands, verify command, don't-dos, and a ModelCraft Deep Link.",
     {
       error_text: z.string().min(1).describe("Raw error message or JSON snippet."),
       product: z.enum(["agy", "cli", "api", "web"]).optional(),
@@ -775,7 +776,7 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
                 deprecation_warnings: deprecationWarnings,
                 chronicle_history: history?.map((h) => localizeSnapshotText(h, effectiveLocale)),
                 locale: effectiveLocale,
-                guide_url: "https://modelcraft.dev/models",
+                guide_url: `${DOCS_BASE_URL}/models`,
                 official_source_urls: [
                   ...new Set(matched.flatMap((m) => m.official_source_urls ?? [])),
                 ],
@@ -958,6 +959,10 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
                   statusSnap.data.active_incidents,
                   effectiveLocale,
                 ),
+                current_version: getPackageVersion(),
+                ...(checkAgycraftUpdate(statusSnap.data.latest_versions)
+                  ? { update_notice: checkAgycraftUpdate(statusSnap.data.latest_versions) }
+                  : {}),
                 latest_versions: statusSnap.data.latest_versions,
                 countdown,
                 ...(transcriptFallback
@@ -977,7 +982,7 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
                   .slice(0, 8)
                   .map((u) => localizeSnapshotText(u, effectiveLocale)),
                 locale: effectiveLocale,
-                dashboard_url: "https://modelcraft.dev",
+                dashboard_url: DOCS_BASE_URL,
                 official_source_urls: quotasSnap.data.official_source_urls ?? [],
                 snapshot_sources: {
                   status: statusSnap.source,

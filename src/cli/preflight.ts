@@ -1,6 +1,5 @@
 import type { StatusSnapshot } from "../types.js";
-
-const DEFAULT_DATA_URL = "https://modelcraft.dev/data/v1";
+import { DEFAULT_DATA_URLS } from "../remote/snapshot-client.js";
 
 export interface PreflightOptions {
   statusUrl?: string;
@@ -26,21 +25,31 @@ export interface PreflightResult {
   error?: string;
 }
 
-export function resolvePreflightStatusUrl(options?: {
+export function resolvePreflightStatusUrls(options?: {
   statusUrl?: string;
   env?: NodeJS.ProcessEnv;
-}): string {
+}): string[] {
   if (options?.statusUrl && options.statusUrl.trim().length > 0) {
-    return options.statusUrl.trim();
+    return [options.statusUrl.trim()];
   }
   const env = options?.env ?? process.env;
   const statusUrl = env.MODELCRAFT_STATUS_URL?.trim();
   if (statusUrl) {
-    return statusUrl;
+    return [statusUrl];
   }
-  const dataUrl = env.MODELCRAFT_DATA_URL?.trim();
-  const base = (dataUrl || DEFAULT_DATA_URL).replace(/\/+$/, "");
-  return `${base}/status.json`;
+  const dataUrl =
+    env.AGYCRAFT_DATA_URL?.trim() || env.MODELCRAFT_DATA_URL?.trim();
+  if (dataUrl) {
+    return [`${dataUrl.replace(/\/+$/, "")}/status.json`];
+  }
+  return DEFAULT_DATA_URLS.map((base) => `${base}/status.json`);
+}
+
+export function resolvePreflightStatusUrl(options?: {
+  statusUrl?: string;
+  env?: NodeJS.ProcessEnv;
+}): string {
+  return resolvePreflightStatusUrls(options)[0]!;
 }
 
 function isRateOrCapacityError(status: unknown, errorText: unknown): boolean {
@@ -62,46 +71,47 @@ function isRateOrCapacityError(status: unknown, errorText: unknown): boolean {
 export async function runPreflight(
   options?: PreflightOptions,
 ): Promise<PreflightResult> {
-  const url = resolvePreflightStatusUrl(options);
+  const urls = resolvePreflightStatusUrls(options);
   const fetchFn = options?.fetchFn ?? globalThis.fetch;
   const timeoutMs = options?.timeoutMs ?? 5000;
   const checkedAt = new Date().toISOString();
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let data: StatusSnapshot | null = null;
+  let hitUrl = urls[0]!;
+  let lastError = "No status endpoints configured";
 
-  let data: StatusSnapshot;
-  try {
-    const resp = await fetchFn(url, {
-      method: "GET",
-      headers: { Accept: "application/json" },
-      signal: controller.signal,
-    });
+  for (const url of urls) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const resp = await fetchFn(url, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        signal: controller.signal,
+      });
 
-    if (!resp.ok) {
-      const reason = `HTTP ${resp.status} ${resp.statusText || ""}`.trim();
-      return {
-        ok: false,
-        exit_code: 1,
-        url,
-        checked_at: checkedAt,
-        overall_status: "unknown",
-        active_incidents_count: 0,
-        degraded_surfaces: [],
-        flagged_sources: [],
-        reasons: [`Failed to fetch status.json (${reason})`],
-        error: reason,
-      };
+      if (!resp.ok) {
+        lastError = `HTTP ${resp.status} ${resp.statusText || ""}`.trim();
+        continue;
+      }
+
+      data = (await resp.json()) as StatusSnapshot;
+      hitUrl = url;
+      break;
+    } catch (err) {
+      lastError =
+        err instanceof Error
+          ? err.name === "AbortError"
+            ? `Request timed out after ${timeoutMs}ms`
+            : err.message
+          : String(err);
+    } finally {
+      clearTimeout(timer);
     }
+  }
 
-    data = (await resp.json()) as StatusSnapshot;
-  } catch (err) {
-    const msg =
-      err instanceof Error
-        ? err.name === "AbortError"
-          ? `Request timed out after ${timeoutMs}ms`
-          : err.message
-        : String(err);
+  const url = hitUrl;
+  if (!data) {
     return {
       ok: false,
       exit_code: 1,
@@ -111,11 +121,9 @@ export async function runPreflight(
       active_incidents_count: 0,
       degraded_surfaces: [],
       flagged_sources: [],
-      reasons: [`Failed to fetch status.json: ${msg}`],
-      error: msg,
+      reasons: [`Failed to fetch status.json: ${lastError}`],
+      error: lastError,
     };
-  } finally {
-    clearTimeout(timer);
   }
 
   const reasons: string[] = [];
