@@ -39,7 +39,7 @@ jobs:
           done
 
       - name: Create Pull Request if snapshots changed
-        uses: peter-evans/create-pull-request@v7
+        uses: peter-evans/create-pull-request@v8
         with:
           commit-message: "chore(snapshots): sync bundled snapshots from modelcraft-data"
           title: "chore(snapshots): sync bundled snapshots"
