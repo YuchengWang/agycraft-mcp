@@ -38,7 +38,7 @@ jobs:
         run: |
           VERSION=$(node -p "require('./package.json').version")
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          if npm view "agycraft-mcp@${VERSION}" version >/dev/null 2>&1; then
+          if curl -sf "https://registry.npmjs.org/agycraft-mcp/${VERSION}" >/dev/null 2>&1; then
             echo "published=true" >> "$GITHUB_OUTPUT"
           else
             echo "published=false" >> "$GITHUB_OUTPUT"
