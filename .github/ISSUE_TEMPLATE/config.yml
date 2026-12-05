@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: ModelCraft Data & Status Catalog
+    url: https://yuchengwang.github.io/modelcraft-data/
+    about: Inspect live ecosystem status, model catalog, and curated error rules
+  - name: Glama Server Listing
+    url: https://glama.ai/mcp/servers/YuchengWang/agycraft-mcp
+    about: Try agycraft-mcp tools in browser or browse tool schemas

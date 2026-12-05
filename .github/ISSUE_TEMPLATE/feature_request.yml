@@ -1,0 +1,23 @@
+name: Feature Request
+description: Suggest a new diagnostic rule, CLI check, or rollup/model enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Describe the workflow pain point, token/quota blind spot, or error domain.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How should agycraft-mcp surface this (CLI command, existing MCP tool field, or prescription)?
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: |
+        Note: `agycraft-mcp` enforces a strict zero-PII local whitelist (`~/.config/agycraft/usage.jsonl`) and never calls undocumented internal endpoints.

@@ -1,0 +1,39 @@
+name: Bug Report
+description: Report a crash, false-positive diagnosis, or inaccurate token/cache metric
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! **Never paste OAuth tokens, API keys, passwords, or private prompts.**
+        You can attach sanitized output from `npx -y agycraft-mcp@latest doctor --json` or `preflight --json`.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce / Command or Tool invoked
+      description: e.g. `npx -y agycraft-mcp@latest doctor` or MCP tool `analyze_token_usage({ window: "7d" })`
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Sanitized diagnostic output (optional)
+      description: Paste redacted JSON output from `doctor --json` or `preflight --json`.
+      render: json
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Node.js version, client (Antigravity / Gemini CLI / Claude / Cursor), and agycraft-mcp version
+      placeholder: "macOS / Linux / Windows, Node 22.x, Antigravity 1.x, agycraft-mcp 0.3.0"
+    validations:
+      required: true
