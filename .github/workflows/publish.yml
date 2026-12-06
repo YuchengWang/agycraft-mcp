@@ -79,7 +79,10 @@ jobs:
         run: |
           ./mcp-publisher login github-oidc
           for i in 1 2 3; do
-            if ./mcp-publisher publish; then
+            OUT=$(./mcp-publisher publish 2>&1) && { echo "$OUT"; exit 0; }
+            echo "$OUT"
+            if echo "$OUT" | grep -qiE "already exists|duplicate version"; then
+              echo "Version already published to Official MCP Registry; skipping."
               exit 0
             fi
             echo "mcp-publisher publish attempt ${i} failed; retrying in 10s..."
