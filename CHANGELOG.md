@@ -5,6 +5,55 @@ All notable changes to `agycraft-mcp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-06
+
+### Added
+
+- **GitHub Sponsors & Ko-fi Funding Configuration**: Added `.github/FUNDING.yml` (`ko_fi: yuchengwang`) and stored the Ko-fi QR code in `assets/kofi-qr.png` with a direct Sponsor section in `README.md`.
+- **Community & CI Infrastructure**: Added GitHub issue templates (`.github/ISSUE_TEMPLATE/`), `CONTRIBUTING.md`, and a pull-request test workflow (`.github/workflows/ci.yml`).
+
+### Changed
+
+- **Dynamic `serverInfo.version` & Verification Docs**: Updated `src/server.ts` to resolve `serverInfo.version` dynamically via `getPackageVersion()` (fixing a stale `"0.2.5"` string), updated the fallback version in `src/paths.ts`, and added `verification/v0.3.0/` (`ENVIRONMENT.md`, `cli-e2e-cases.md`, `mcp-e2e-cases.md`, `EVALUATION.md`).
+- **Documentation Decoupling (`setup.md` & `README.md`)**: Extracted detailed installation commands, JSON configs, and sandbox isolation guides from `README.md` into `setup.md`, annotated the `v0.2.0` independent benchmark version, linked Official MCP Registry, Glama, and the DEV Community case study in `README.md`, and consolidated all release history into `CHANGELOG.md`.
+- **Dependency Updates**: Bumped `zod` to `^4.6.7`, `tsup` to `^9.0.0`, `vitest` to `^5.1.2`, and updated GitHub Actions dependencies (`codeql-action` v4, `create-pull-request` v8).
+
+## [0.3.0] - 2026-12-05
+
+### Added
+
+- **Subagent Token Attribution & `by_session_kind` Cost Splitting**: Added subagent vs main-session token attribution and strict USD cost conservation across `token-window`, `transcript-meta`, and `privacy` whitelist fields.
+- **Project Inheritance**: Extended project-scoped attribution so subagent transcripts inherit their parent session's `project_hash`.
+- **Sonar Fine-Grained Spend Diagnostics**: Added fine-grained Sonar spend diagnostics and subagent/Sonar antipattern detection in `src/analyzers/antipatterns.ts`.
+- **Verification**: Verified in `verification/v0.3.0/` (`142/142` unit tests passing across 13 test files, plus CLI readonly and live MCP Stdio JSON-RPC E2E checks).
+
+## [0.2.7] - 2026-12-05
+
+### Added
+
+- **Security Automation**: Added `.github/dependabot.yml` and `.github/workflows/codeql.yml` security scanning workflows.
+
+### Changed
+
+- **B-Tier Tool Schemas & Registry Publishing**: Refined B-tier MCP tool schemas in `src/server.ts` and updated `.github/workflows/publish.yml` to wait for npm registry propagation before publishing to the MCP Registry.
+
+## [0.2.6] - 2026-12-05
+
+### Added
+
+- **MCP Registry & Glama Metadata**: Added `server.json`, `glama.json`, `.github/workflows/sync-snapshots.yml`, and automated npm + MCP Registry publishing in `.github/workflows/publish.yml`.
+- **Multi-Source GitHub Data Fallback & Auto-Update Checks**: Added multi-source GitHub raw data fallback in `src/remote/snapshot-client.ts` and version update checks in `doctor` and `preflight`.
+
+### Changed
+
+- **Docs Decoupling**: Decoupled documentation links and updated `preflight`, `setup`, `error-diagnoser`, and `paths` handling.
+
+## [0.2.5] - 2026-12-04
+
+### Fixed
+
+- **CLI Log Timestamp Parsing & Background Spend Attribution**: Fixed glog/local timestamp parsing in `src/collectors/cli-log.ts` and clarified `background_spend_warning` source attribution in `src/analyzers/antipatterns.ts` and `snapshots/channels.json`.
+
 ## [0.2.4] - 2026-12-04
 
 ### Added
