@@ -86,3 +86,15 @@ jobs:
             sleep 10
           done
           exit 1
+
+      - name: Sync & Publish to LobeHub Marketplace
+        if: ${{ secrets.LOBEHUB_USER_CREDENTIALS != '' }}
+        env:
+          LOBEHUB_USER_CREDENTIALS: ${{ secrets.LOBEHUB_USER_CREDENTIALS }}
+        run: |
+          mkdir -p "$HOME/.lobehub-market"
+          printf '%s' "$LOBEHUB_USER_CREDENTIALS" > "$HOME/.lobehub-market/user-credentials.json"
+          chmod 600 "$HOME/.lobehub-market/user-credentials.json"
+          npx -y @lobehub/market-cli plugin init --force --stdio "node dist/index.js"
+          npx -y @lobehub/market-cli plugin update
+        continue-on-error: false
