@@ -177,13 +177,17 @@ export function evaluateSessionLifecycle(
     reason = "WARM_CACHE_HOLD";
   }
 
-  // Subagent silent policy: never suggest /compact for non-interactive sessions;
-  // only surface URGENT_ROTATE, and flag >=200K subagents as anomaly.
+  // Subagent budget guard: surface >=150K token warnings and escalate >=200K
+  // non-interactive subagents to URGENT_ROTATE with subagent_anomaly flag.
   const subagentAnomaly = !m.is_interactive && c >= 200_000;
-  if (!m.is_interactive && action !== "URGENT_ROTATE") {
-    action = "HOLD_CACHE";
-    reason =
-      c >= 120_000 && h >= 90 && idle < 300 ? "WARM_CACHE_HOLD" : "BELOW_THRESHOLD";
+  if (!m.is_interactive) {
+    if (c >= 200_000) {
+      action = "URGENT_ROTATE";
+      reason = "CRITICAL_CEILING_OR_ERROR";
+    } else if (c >= 150_000 && action === "HOLD_CACHE") {
+      action = "SUGGEST_COMPACT";
+      reason = "LATENCY_INFLECTION_COMPACT";
+    }
   }
 
   // Cooldown & deduplication

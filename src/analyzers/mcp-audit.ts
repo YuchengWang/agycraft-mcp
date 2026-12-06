@@ -1,0 +1,724 @@
+import { readdir, readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { SupportedLocale } from "../i18n.js";
+import { estimateTokens } from "./rules-hygiene.js";
+
+export type McpScope = "global" | "global_plugin" | "project" | "project_plugin";
+export type McpLoadingMode = "eager" | "lazy" | "unknown";
+export type McpAuditSeverity = "ok" | "warn" | "error" | "info";
+
+export const MCP_HEAVY_SCHEMA_WARN_TOKENS = 10_000;
+export const MCP_HEAVY_SCHEMA_ERROR_TOKENS = 25_000;
+export const MCP_MANY_TOOLS_WARN_COUNT = 20;
+
+export interface McpHeavyTool {
+  name: string;
+  bytes: number;
+  tokens: number;
+}
+
+export interface AuditedMcpServer {
+  name: string;
+  scope: McpScope;
+  dimension: "global" | "project";
+  plugin_name?: string;
+  source_label: string;
+  enabled: boolean;
+  loading_mode: McpLoadingMode;
+  has_cache: boolean;
+  cache_dir_name?: string;
+  tool_count: number;
+  schema_bytes: number;
+  lazy_manifest_tokens_per_turn: number;
+  full_schema_tokens: number;
+  instructions_bytes: number;
+  instructions_tokens: number;
+  on_demand_load_tokens: number;
+  effective_per_turn_tokens: number;
+  top_heavy_tools: McpHeavyTool[];
+}
+
+export interface McpDimensionSummary {
+  configured_count: number;
+  enabled_count: number;
+  tool_count: number;
+  per_turn_tokens: number;
+  full_schema_tokens: number;
+  servers: AuditedMcpServer[];
+}
+
+export interface StaleMcpCache {
+  name: string;
+  tool_count: number;
+  schema_bytes: number;
+  full_schema_tokens: number;
+}
+
+export interface McpAuditCheck {
+  id:
+    | "mcp_heavy_schema"
+    | "mcp_many_tools"
+    | "mcp_shadow_duplicate"
+    | "mcp_functional_overlap"
+    | "mcp_stale_cache";
+  severity: McpAuditSeverity;
+  title: string;
+  detail: string;
+  fix_hint?: string;
+}
+
+export interface McpAuditReport {
+  locale: SupportedLocale;
+  thresholds: {
+    heavy_schema_warn_tokens: number;
+    heavy_schema_error_tokens: number;
+    many_tools_warn_count: number;
+  };
+  global: McpDimensionSummary;
+  project: McpDimensionSummary;
+  stale_caches: StaleMcpCache[];
+  combined: {
+    configured_servers: number;
+    active_servers: number;
+    total_tools: number;
+    per_turn_manifest_tokens: number;
+    full_schema_tokens: number;
+    estimated_lazy_savings_tokens: number;
+    estimated_lazy_savings_pct: number;
+  };
+  shadow_duplicates: string[];
+  functional_overlaps: string[][];
+  checks: McpAuditCheck[];
+  recommendations: string[];
+}
+
+export interface McpAuditOptions {
+  cwd?: string;
+  homeDir?: string;
+  geminiDir?: string;
+  locale?: SupportedLocale;
+  topN?: number;
+}
+
+interface DiscoveredMcpServer {
+  name: string;
+  scope: McpScope;
+  dimension: "global" | "project";
+  plugin_name?: string;
+  source_label: string;
+  enabled: boolean;
+  explicitMode?: McpLoadingMode;
+}
+
+interface CachedMcpSchema {
+  dirName: string;
+  toolNames: string[];
+  toolCount: number;
+  schemaBytes: number;
+  fullSchemaTokens: number;
+  instructionsBytes: number;
+  instructionsTokens: number;
+  topHeavyTools: McpHeavyTool[];
+}
+
+async function readJsonSafe(filePath: string): Promise<Record<string, unknown> | null> {
+  try {
+    const raw = await readFile(filePath, "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function listSubdirs(dirPath: string): Promise<string[]> {
+  try {
+    const entries = await readdir(dirPath, { withFileTypes: true });
+    return entries
+      .filter((e) => e.isDirectory())
+      .map((e) => e.name)
+      .sort((a, b) => a.localeCompare(b));
+  } catch {
+    return [];
+  }
+}
+
+function parseLoadingModeHint(entry: Record<string, unknown>): McpLoadingMode | undefined {
+  if (entry.eager === true || entry.lazy === false || entry.loading_mode === "eager") {
+    return "eager";
+  }
+  if (
+    entry.lazy === true ||
+    entry.eager === false ||
+    entry.loading_mode === "lazy" ||
+    entry.defer_loading === true
+  ) {
+    return "lazy";
+  }
+  return undefined;
+}
+
+function parseEntryEnabled(entry: Record<string, unknown>): boolean {
+  if (entry.disabled === true || entry.enabled === false) {
+    return false;
+  }
+  return true;
+}
+
+async function loadEnablementOverrides(geminiDir: string): Promise<Map<string, boolean>> {
+  const overrides = new Map<string, boolean>();
+  const parsed = await readJsonSafe(join(geminiDir, "mcp-server-enablement.json"));
+  if (!parsed) {
+    return overrides;
+  }
+  for (const [name, val] of Object.entries(parsed)) {
+    if (val && typeof val === "object" && !Array.isArray(val)) {
+      const enabledVal = (val as Record<string, unknown>).enabled;
+      if (typeof enabledVal === "boolean") {
+        overrides.set(name, enabledVal);
+      }
+    }
+  }
+  return overrides;
+}
+
+async function extractServersFromConfig(
+  filePath: string,
+  scope: McpScope,
+  dimension: "global" | "project",
+  sourceLabel: string,
+  enablementOverrides: Map<string, boolean>,
+  pluginName?: string,
+): Promise<DiscoveredMcpServer[]> {
+  const root = await readJsonSafe(filePath);
+  if (!root) {
+    return [];
+  }
+  const mcpServers = root.mcpServers;
+  if (!mcpServers || typeof mcpServers !== "object" || Array.isArray(mcpServers)) {
+    return [];
+  }
+
+  const out: DiscoveredMcpServer[] = [];
+  for (const [name, rawEntry] of Object.entries(mcpServers as Record<string, unknown>)) {
+    if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+      continue;
+    }
+    const entry = rawEntry as Record<string, unknown>;
+    const entryEnabled = parseEntryEnabled(entry);
+    const override = enablementOverrides.get(name);
+    const enabled = override !== undefined ? override : entryEnabled;
+    const explicitMode = parseLoadingModeHint(entry);
+
+    out.push({
+      name,
+      scope,
+      dimension,
+      ...(pluginName ? { plugin_name: pluginName } : {}),
+      source_label: sourceLabel,
+      enabled,
+      ...(explicitMode ? { explicitMode } : {}),
+    });
+  }
+  return out;
+}
+
+async function scanCachedSchemas(geminiDir: string): Promise<Map<string, CachedMcpSchema>> {
+  const caches = new Map<string, CachedMcpSchema>();
+  const mcpRoots = [
+    join(geminiDir, "antigravity-cli", "mcp"),
+    join(geminiDir, "antigravity", "mcp"),
+  ];
+
+  for (const root of mcpRoots) {
+    const subdirs = await listSubdirs(root);
+    for (const dirName of subdirs) {
+      if (caches.has(dirName)) {
+        continue;
+      }
+      const fullDir = join(root, dirName);
+      let entries;
+      try {
+        entries = await readdir(fullDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+
+      const tools: McpHeavyTool[] = [];
+      const toolNames: string[] = [];
+      let schemaBytes = 0;
+      let fullSchemaTokens = 0;
+      let instructionsBytes = 0;
+      let instructionsTokens = 0;
+
+      for (const entry of entries) {
+        if (!entry.isFile()) {
+          continue;
+        }
+        const entryPath = join(fullDir, entry.name);
+        if (entry.name.endsWith(".json")) {
+          try {
+            const content = await readFile(entryPath, "utf8");
+            const est = estimateTokens(content);
+            const toolName = entry.name.slice(0, -5);
+            toolNames.push(toolName);
+            schemaBytes += est.bytes;
+            fullSchemaTokens += est.tokens;
+            tools.push({
+              name: toolName,
+              bytes: est.bytes,
+              tokens: est.tokens,
+            });
+          } catch {
+            // ignore unreadable tool schema
+          }
+        } else if (entry.name === "instructions.md") {
+          try {
+            const content = await readFile(entryPath, "utf8");
+            const est = estimateTokens(content);
+            instructionsBytes = est.bytes;
+            instructionsTokens = est.tokens;
+          } catch {
+            // ignore unreadable instructions
+          }
+        }
+      }
+
+      toolNames.sort((a, b) => a.localeCompare(b));
+      tools.sort((a, b) => b.tokens - a.tokens || b.bytes - a.bytes || a.name.localeCompare(b.name));
+
+      caches.set(dirName, {
+        dirName,
+        toolNames,
+        toolCount: tools.length,
+        schemaBytes,
+        fullSchemaTokens,
+        instructionsBytes,
+        instructionsTokens,
+        topHeavyTools: tools.slice(0, 3),
+      });
+    }
+  }
+
+  return caches;
+}
+
+function matchCacheForServer(
+  server: DiscoveredMcpServer,
+  caches: Map<string, CachedMcpSchema>,
+): CachedMcpSchema | undefined {
+  const exact = caches.get(server.name);
+  if (exact) {
+    return exact;
+  }
+  if (server.plugin_name) {
+    const underscoreKey = `${server.plugin_name}_${server.name}`;
+    if (caches.has(underscoreKey)) {
+      return caches.get(underscoreKey);
+    }
+    const dashKey = `${server.plugin_name}-${server.name}`;
+    if (caches.has(dashKey)) {
+      return caches.get(dashKey);
+    }
+  }
+  const suffix = `_${server.name}`;
+  for (const [dirName, cache] of caches.entries()) {
+    if (dirName.endsWith(suffix)) {
+      return cache;
+    }
+  }
+  return undefined;
+}
+
+function buildAuditedServer(
+  server: DiscoveredMcpServer,
+  cache: CachedMcpSchema | undefined,
+): AuditedMcpServer {
+  const hasCache = cache !== undefined;
+  const toolCount = cache?.toolCount ?? 0;
+  const schemaBytes = cache?.schemaBytes ?? 0;
+  const fullSchemaTokens = cache?.fullSchemaTokens ?? 0;
+  const instructionsBytes = cache?.instructionsBytes ?? 0;
+  const instructionsTokens = cache?.instructionsTokens ?? 0;
+  const onDemandLoadTokens = fullSchemaTokens + instructionsTokens;
+
+  const manifestText =
+    cache && cache.toolNames.length > 0
+      ? `# ${server.name}\nLazy:\n${cache.toolNames.join("\n")}`
+      : `# ${server.name}`;
+  const lazyManifestTokensPerTurn = estimateTokens(manifestText).tokens;
+
+  let loadingMode: McpLoadingMode = "unknown";
+  if (server.explicitMode) {
+    loadingMode = server.explicitMode;
+  } else if (hasCache && toolCount >= 5) {
+    loadingMode = "lazy";
+  }
+
+  let effectivePerTurnTokens = 0;
+  if (server.enabled) {
+    effectivePerTurnTokens =
+      loadingMode === "eager" ? onDemandLoadTokens : lazyManifestTokensPerTurn;
+  }
+
+  return {
+    name: server.name,
+    scope: server.scope,
+    dimension: server.dimension,
+    ...(server.plugin_name ? { plugin_name: server.plugin_name } : {}),
+    source_label: server.source_label,
+    enabled: server.enabled,
+    loading_mode: loadingMode,
+    has_cache: hasCache,
+    ...(cache ? { cache_dir_name: cache.dirName } : {}),
+    tool_count: toolCount,
+    schema_bytes: schemaBytes,
+    lazy_manifest_tokens_per_turn: lazyManifestTokensPerTurn,
+    full_schema_tokens: fullSchemaTokens,
+    instructions_bytes: instructionsBytes,
+    instructions_tokens: instructionsTokens,
+    on_demand_load_tokens: onDemandLoadTokens,
+    effective_per_turn_tokens: effectivePerTurnTokens,
+    top_heavy_tools: cache?.topHeavyTools ?? [],
+  };
+}
+
+function summarizeDimension(servers: AuditedMcpServer[]): McpDimensionSummary {
+  const sorted = [...servers].sort(
+    (a, b) =>
+      b.full_schema_tokens - a.full_schema_tokens ||
+      b.effective_per_turn_tokens - a.effective_per_turn_tokens ||
+      a.name.localeCompare(b.name),
+  );
+  const active = sorted.filter((s) => s.enabled);
+  return {
+    configured_count: sorted.length,
+    enabled_count: active.length,
+    tool_count: active.reduce((sum, s) => sum + s.tool_count, 0),
+    per_turn_tokens: active.reduce((sum, s) => sum + s.effective_per_turn_tokens, 0),
+    full_schema_tokens: active.reduce((sum, s) => sum + s.on_demand_load_tokens, 0),
+    servers: sorted,
+  };
+}
+
+function detectFunctionalOverlaps(activeServers: AuditedMcpServer[]): string[][] {
+  const activeNames = new Set(activeServers.map((s) => s.name.toLowerCase()));
+  const groups: string[][] = [];
+
+  const browserAutomation = ["cua", "chrome_devtools", "playwright", "puppeteer"].filter((n) =>
+    activeNames.has(n),
+  );
+  if (browserAutomation.length >= 2) {
+    groups.push(browserAutomation);
+  }
+
+  return groups;
+}
+
+export async function analyzeMcpAudit(
+  options?: McpAuditOptions,
+): Promise<McpAuditReport> {
+  const cwd = options?.cwd ?? process.cwd();
+  const homeDir = options?.homeDir ?? homedir();
+  const geminiDir = options?.geminiDir ?? join(homeDir, ".gemini");
+  const locale: SupportedLocale = options?.locale ?? "en";
+
+  const enablementOverrides = await loadEnablementOverrides(geminiDir);
+  const discoveredRaw: DiscoveredMcpServer[] = [];
+
+  // 1. Global configs
+  const globalFiles: Array<{ path: string; label: string }> = [
+    {
+      path: join(geminiDir, "config", "mcp_config.json"),
+      label: "~/.gemini/config/mcp_config.json",
+    },
+    {
+      path: join(geminiDir, "antigravity", "mcp_config.json"),
+      label: "~/.gemini/antigravity/mcp_config.json",
+    },
+    {
+      path: join(geminiDir, "antigravity-ide", "mcp_config.json"),
+      label: "~/.gemini/antigravity-ide/mcp_config.json",
+    },
+  ];
+  for (const gf of globalFiles) {
+    discoveredRaw.push(
+      ...(await extractServersFromConfig(
+        gf.path,
+        "global",
+        "global",
+        gf.label,
+        enablementOverrides,
+      )),
+    );
+  }
+
+  const globalPlugins = await listSubdirs(join(geminiDir, "config", "plugins"));
+  for (const pluginName of globalPlugins) {
+    discoveredRaw.push(
+      ...(await extractServersFromConfig(
+        join(geminiDir, "config", "plugins", pluginName, "mcp_config.json"),
+        "global_plugin",
+        "global",
+        `~/.gemini/config/plugins/${pluginName}/mcp_config.json`,
+        enablementOverrides,
+        pluginName,
+      )),
+    );
+  }
+
+  // 2. Project configs
+  discoveredRaw.push(
+    ...(await extractServersFromConfig(
+      join(cwd, ".mcp.json"),
+      "project",
+      "project",
+      "./.mcp.json",
+      enablementOverrides,
+    )),
+  );
+
+  const projectPlugins = await listSubdirs(join(cwd, ".agent", "plugins"));
+  for (const pluginName of projectPlugins) {
+    discoveredRaw.push(
+      ...(await extractServersFromConfig(
+        join(cwd, ".agent", "plugins", pluginName, "mcp_config.json"),
+        "project_plugin",
+        "project",
+        `./.agent/plugins/${pluginName}/mcp_config.json`,
+        enablementOverrides,
+        pluginName,
+      )),
+    );
+  }
+
+  // Deduplicate within the same dimension (global vs project)
+  const seenInDimension = new Set<string>();
+  const discovered: DiscoveredMcpServer[] = [];
+  for (const srv of discoveredRaw) {
+    const key = `${srv.dimension}:${srv.name}`;
+    if (seenInDimension.has(key)) {
+      continue;
+    }
+    seenInDimension.add(key);
+    discovered.push(srv);
+  }
+
+  // 3. Cached schemas (zero subprocess spawning)
+  const caches = await scanCachedSchemas(geminiDir);
+  const matchedCacheDirs = new Set<string>();
+
+  const globalServers: AuditedMcpServer[] = [];
+  const projectServers: AuditedMcpServer[] = [];
+
+  for (const srv of discovered) {
+    const cache = matchCacheForServer(srv, caches);
+    if (cache) {
+      matchedCacheDirs.add(cache.dirName);
+    }
+    const audited = buildAuditedServer(srv, cache);
+    if (srv.dimension === "global") {
+      globalServers.push(audited);
+    } else {
+      projectServers.push(audited);
+    }
+  }
+
+  const staleCaches: StaleMcpCache[] = [];
+  for (const [dirName, cache] of caches.entries()) {
+    if (!matchedCacheDirs.has(dirName)) {
+      staleCaches.push({
+        name: dirName,
+        tool_count: cache.toolCount,
+        schema_bytes: cache.schemaBytes,
+        full_schema_tokens: cache.fullSchemaTokens,
+      });
+    }
+  }
+  staleCaches.sort((a, b) => b.full_schema_tokens - a.full_schema_tokens || a.name.localeCompare(b.name));
+
+  const globalSummary = summarizeDimension(globalServers);
+  const projectSummary = summarizeDimension(projectServers);
+
+  const allActive = [...globalSummary.servers, ...projectSummary.servers].filter((s) => s.enabled);
+  const configuredServers = globalSummary.configured_count + projectSummary.configured_count;
+  const activeServers = allActive.length;
+  const totalTools = globalSummary.tool_count + projectSummary.tool_count;
+  const perTurnManifestTokens = globalSummary.per_turn_tokens + projectSummary.per_turn_tokens;
+  const fullSchemaTokens = globalSummary.full_schema_tokens + projectSummary.full_schema_tokens;
+  const estimatedLazySavingsTokens = Math.max(0, fullSchemaTokens - perTurnManifestTokens);
+  const estimatedLazySavingsPct =
+    fullSchemaTokens > 0
+      ? Math.round((estimatedLazySavingsTokens / fullSchemaTokens) * 1000) / 10
+      : 0;
+
+  // 4. Diagnostics
+  const globalNames = new Set(globalSummary.servers.map((s) => s.name));
+  const shadowDuplicates = projectSummary.servers
+    .filter((s) => globalNames.has(s.name))
+    .map((s) => s.name);
+
+  const functionalOverlaps = detectFunctionalOverlaps(allActive);
+  const heavyServers = allActive.filter(
+    (s) => s.full_schema_tokens >= MCP_HEAVY_SCHEMA_WARN_TOKENS,
+  );
+  const criticalHeavyServers = heavyServers.filter(
+    (s) => s.full_schema_tokens >= MCP_HEAVY_SCHEMA_ERROR_TOKENS,
+  );
+  const manyToolServers = allActive.filter(
+    (s) => s.tool_count >= MCP_MANY_TOOLS_WARN_COUNT,
+  );
+
+  const checks: McpAuditCheck[] = [];
+  const recommendations: string[] = [];
+
+  if (heavyServers.length > 0) {
+    const isError = criticalHeavyServers.length > 0;
+    const listText = heavyServers
+      .map((s) => `${s.name} (~${s.full_schema_tokens.toLocaleString()} tok)`)
+      .join(", ");
+    checks.push({
+      id: "mcp_heavy_schema",
+      severity: isError ? "error" : "warn",
+      title:
+        locale === "zh"
+          ? `发现重型 MCP Schema (${heavyServers.length} 个服务 >= ${MCP_HEAVY_SCHEMA_WARN_TOKENS.toLocaleString()} tok)`
+          : `Heavy MCP schema(s) detected (${heavyServers.length} server(s) >= ${MCP_HEAVY_SCHEMA_WARN_TOKENS.toLocaleString()} tok)`,
+      detail:
+        locale === "zh"
+          ? `以下 MCP 完整工具 Schema 体积较大: ${listText}。每次按需加载或设为 eager 模式都会显著推高上下文开销。`
+          : `Heavy full tool schemas: ${listText}. Invoking them via read_file or running in eager mode adds substantial context overhead.`,
+      fix_hint:
+        locale === "zh"
+          ? "确保重型 MCP 保持 lazy 按需加载，避免将其设为 eager 或在单轮中高频全量读取其 JSON Schema。"
+          : "Keep heavy MCPs in lazy mode and avoid marking them eager or loading all tool schemas unnecessarily.",
+    });
+    recommendations.push(
+      locale === "zh"
+        ? `重型 Schema 优化: ${listText}。建议保持 lazy 模式，或将低频工具拆分为按需 CLI/Skill。`
+        : `Heavy MCP schemas (${listText}): keep in lazy mode or move infrequent tools to on-demand CLI/skills.`,
+    );
+  }
+
+  if (manyToolServers.length > 0) {
+    const listText = manyToolServers
+      .map((s) => `${s.name} (${s.tool_count} tools)`)
+      .join(", ");
+    checks.push({
+      id: "mcp_many_tools",
+      severity: "warn",
+      title:
+        locale === "zh"
+          ? `MCP 工具数量过多 (${manyToolServers.length} 个服务 >= ${MCP_MANY_TOOLS_WARN_COUNT} 个工具)`
+          : `High tool count MCP(s) (${manyToolServers.length} server(s) >= ${MCP_MANY_TOOLS_WARN_COUNT} tools)`,
+      detail:
+        locale === "zh"
+          ? `工具数过多会增大每轮 Lazy 清单长度并提高模型选错工具的概率: ${listText}。`
+          : `Many tools expand the per-turn Lazy manifest and increase tool-selection ambiguity: ${listText}.`,
+      fix_hint:
+        locale === "zh"
+          ? "按领域拆分 MCP 或仅保留高频核心工具，其余通过 CLI 能力发现按需调用。"
+          : "Split oversized MCPs by domain or expose only high-frequency core tools.",
+    });
+    recommendations.push(
+      locale === "zh"
+        ? `工具数过多 (${listText}): 建议裁剪低频工具以缩短每轮 Lazy 清单并降低选型歧义。`
+        : `High tool count (${listText}): trim low-frequency tools to shrink the per-turn Lazy manifest.`,
+    );
+  }
+
+  if (shadowDuplicates.length > 0) {
+    const dupList = shadowDuplicates.join(", ");
+    checks.push({
+      id: "mcp_shadow_duplicate",
+      severity: "warn",
+      title:
+        locale === "zh"
+          ? `全局与项目级 MCP 重名冲突 (${shadowDuplicates.length} 个)`
+          : `Global vs Project MCP shadow duplicate (${shadowDuplicates.length})`,
+      detail:
+        locale === "zh"
+          ? `以下 MCP 同时在全局与项目配置中声明: ${dupList}，可能导致重复加载或作用域覆盖歧义。`
+          : `Configured in both Global and Project scopes: ${dupList}. This can cause duplicate manifests or ambiguous overrides.`,
+      fix_hint:
+        locale === "zh"
+          ? "建议仅在单一作用域保留（项目专用放 .mcp.json/.agent/plugins，通用放 ~/.gemini）。"
+          : "Keep each MCP in a single scope (project-specific in .mcp.json/.agent/plugins, general-purpose in ~/.gemini).",
+    });
+    recommendations.push(
+      locale === "zh"
+        ? `消除作用域重复配置 (${dupList}): 全局与项目不要重复挂载同名 MCP。`
+        : `Resolve Global/Project duplicate MCPs (${dupList}) to avoid redundant manifests.`,
+    );
+  }
+
+  if (functionalOverlaps.length > 0) {
+    const overlapText = functionalOverlaps.map((g) => g.join(" + ")).join("; ");
+    checks.push({
+      id: "mcp_functional_overlap",
+      severity: "info",
+      title:
+        locale === "zh"
+          ? `检测到功能重叠的 MCP 组合 (${overlapText})`
+          : `Functional MCP overlap detected (${overlapText})`,
+      detail:
+        locale === "zh"
+          ? `同时启用功能重叠的 MCP (${overlapText}) 会叠加每轮清单与工具选择开销。`
+          : `Running overlapping MCPs (${overlapText}) adds redundant per-turn manifest and tool-routing overhead.`,
+      fix_hint:
+        locale === "zh"
+          ? "若仅使用其中一套自动化链路，可在 ~/.gemini/mcp-server-enablement.json 中禁用另一套。"
+          : "Disable the unused overlapping server in ~/.gemini/mcp-server-enablement.json if only one workflow is needed.",
+    });
+    recommendations.push(
+      locale === "zh"
+        ? `功能重叠提示 (${overlapText}): 按当前任务保留主力工具即可，减少每轮清单体积。`
+        : `Functional overlap (${overlapText}): disable unused overlapping servers to keep context lean.`,
+    );
+  }
+
+  if (staleCaches.length > 0) {
+    const staleList = staleCaches.map((c) => `${c.name} (${c.tool_count} tools)`).join(", ");
+    checks.push({
+      id: "mcp_stale_cache",
+      severity: "info",
+      title:
+        locale === "zh"
+          ? `发现未引用的本地 MCP Schema 缓存 (${staleCaches.length} 个)`
+          : `Unreferenced local MCP schema cache(s) (${staleCaches.length})`,
+      detail:
+        locale === "zh"
+          ? `以下缓存目录当前未匹配到已配置的 MCP: ${staleList}。`
+          : `Cached schema directories not matched by active/configured servers: ${staleList}.`,
+    });
+  }
+
+  return {
+    locale,
+    thresholds: {
+      heavy_schema_warn_tokens: MCP_HEAVY_SCHEMA_WARN_TOKENS,
+      heavy_schema_error_tokens: MCP_HEAVY_SCHEMA_ERROR_TOKENS,
+      many_tools_warn_count: MCP_MANY_TOOLS_WARN_COUNT,
+    },
+    global: globalSummary,
+    project: projectSummary,
+    stale_caches: staleCaches,
+    combined: {
+      configured_servers: configuredServers,
+      active_servers: activeServers,
+      total_tools: totalTools,
+      per_turn_manifest_tokens: perTurnManifestTokens,
+      full_schema_tokens: fullSchemaTokens,
+      estimated_lazy_savings_tokens: estimatedLazySavingsTokens,
+      estimated_lazy_savings_pct: estimatedLazySavingsPct,
+    },
+    shadow_duplicates: shadowDuplicates,
+    functional_overlaps: functionalOverlaps,
+    checks,
+    recommendations,
+  };
+}

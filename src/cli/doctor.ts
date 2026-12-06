@@ -14,6 +14,11 @@ import { checkAgycraftUpdate, getCacheDir, getPackageVersion, getSnapshotsDir } 
 import { analyzeTranscriptStructure } from "../collectors/transcript-meta.js";
 import { evaluateSessionLifecycle } from "../analyzers/session-lifecycle.js";
 import {
+  analyzeRulesAndSkillsHygiene,
+  type RulesAndSkillsAuditReport,
+} from "../analyzers/rules-hygiene.js";
+import { analyzeMcpAudit } from "../analyzers/mcp-audit.js";
+import {
   extractTranscriptTailLifecycleMetrics,
   findLatestTranscriptPath,
 } from "./hook-check.js";
@@ -54,6 +59,17 @@ export interface DoctorCheckItem {
   fix_hint?: string;
 }
 
+export interface DoctorMcpAuditSummary {
+  global_enabled: number;
+  project_enabled: number;
+  total_tools: number;
+  per_turn_manifest_tokens: number;
+  full_schema_tokens: number;
+  estimated_lazy_savings_tokens: number;
+  shadow_duplicates: string[];
+  stale_caches_count: number;
+}
+
 export interface DoctorReport {
   generated_at: string;
   node_version: string;
@@ -66,6 +82,8 @@ export interface DoctorReport {
   };
   git_safety_guardrail_snippet: string;
   geminiignore_template: string;
+  rules_and_skills_audit?: RulesAndSkillsAuditReport;
+  mcp_audit?: DoctorMcpAuditSummary;
 }
 
 export interface DoctorOptions {
@@ -666,6 +684,52 @@ export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> 
     });
   }
 
+  // 7b. Full-scope Rules & Skills Hygiene Audit (CJK/ASCII-aware, frontmatter split, shadow & oversize checks)
+  const rulesAndSkillsAudit = await analyzeRulesAndSkillsHygiene({
+    cwd,
+    homeDir: home,
+    locale,
+  });
+  for (const auditCheck of rulesAndSkillsAudit.checks) {
+    checks.push({
+      id: auditCheck.id,
+      category: "context_hygiene",
+      severity: auditCheck.severity,
+      title: auditCheck.title,
+      detail: auditCheck.detail,
+      ...(auditCheck.fix_hint ? { fix_hint: auditCheck.fix_hint } : {}),
+    });
+  }
+
+  // 7c. Static MCP Audit (Global vs Project, zero subprocesses)
+  const mcpAuditReport = await analyzeMcpAudit({
+    cwd,
+    homeDir: home,
+    locale,
+  });
+  for (const mcpCheck of mcpAuditReport.checks) {
+    if (mcpCheck.id === "mcp_heavy_schema" || mcpCheck.id === "mcp_shadow_duplicate") {
+      checks.push({
+        id: mcpCheck.id,
+        category: "context_hygiene",
+        severity: mcpCheck.severity,
+        title: mcpCheck.title,
+        detail: mcpCheck.detail,
+        ...(mcpCheck.fix_hint ? { fix_hint: mcpCheck.fix_hint } : {}),
+      });
+    }
+  }
+  const mcpAuditSummary: DoctorMcpAuditSummary = {
+    global_enabled: mcpAuditReport.global.enabled_count,
+    project_enabled: mcpAuditReport.project.enabled_count,
+    total_tools: mcpAuditReport.combined.total_tools,
+    per_turn_manifest_tokens: mcpAuditReport.combined.per_turn_manifest_tokens,
+    full_schema_tokens: mcpAuditReport.combined.full_schema_tokens,
+    estimated_lazy_savings_tokens: mcpAuditReport.combined.estimated_lazy_savings_tokens,
+    shadow_duplicates: mcpAuditReport.shadow_duplicates,
+    stale_caches_count: mcpAuditReport.stale_caches.length,
+  };
+
   // 8. Offline, zero-write, lock-free rollup cost_summary & deprecated model alerts
   const modelsSnapshot = await loadOfflineModelsSnapshot(options?.snapshotsDir);
   const costSummary = await readRollupCostSummary({
@@ -863,6 +927,8 @@ export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> 
     summary,
     git_safety_guardrail_snippet: GIT_SAFETY_GUARDRAIL_SNIPPET,
     geminiignore_template: GEMINIIGNORE_TEMPLATE,
+    rules_and_skills_audit: rulesAndSkillsAudit,
+    mcp_audit: mcpAuditSummary,
   };
 }
 
@@ -901,6 +967,26 @@ export function formatDoctorReport(report: DoctorReport): string {
     lines.push("");
     lines.push("--- Recommended .geminiignore Template ---");
     lines.push(report.geminiignore_template.trimEnd());
+  }
+
+  const audit = report.rules_and_skills_audit;
+  if (audit && (audit.top_resident_items.length > 0 || audit.recommendations.length > 0)) {
+    lines.push("");
+    lines.push(
+      `--- Rules & Skills Audit (resident ~${audit.totals.resident_tokens.toLocaleString()} tok across ${audit.totals.rule_files} rule(s), ${audit.totals.skill_files} skill(s)) ---`,
+    );
+    for (const item of audit.top_resident_items) {
+      const kindTag = item.kind === "skill" ? "skill-fm" : "rule";
+      lines.push(
+        `  - ${item.label} [${kindTag}]: ~${item.resident_tokens.toLocaleString()} tok (${item.bytes} B)`,
+      );
+    }
+    if (audit.recommendations.length > 0) {
+      lines.push("  Recommendations:");
+      for (const rec of audit.recommendations) {
+        lines.push(`    * ${rec}`);
+      }
+    }
   }
 
   return lines.join("\n");

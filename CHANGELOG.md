@@ -5,6 +5,20 @@ All notable changes to `agycraft-mcp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-06
+
+### Added
+
+- **PreToolUse In-Flight Circuit Breaker (`hook-guard`)**: Added `agycraft-mcp hook-guard` subcommand with strict Fail-Open (`{"decision":"allow"}` on any error/timeout/malformed stdin) and sub-100ms O(1) tail inspection. Tracks a 20-entry sliding window (`inflight_watchdog.json`, 10-min TTL, hashed args/session keys) to break consecutive polling loops (`>=3`), flags `sleep >= 5s` or async `run_command` calls missing `NotificationTimeoutSeconds`, trips on `>=3` consecutive tail transcript tool errors, and enforces `>=200K` subagent / `>=400K` main-session token circuit breaking.
+- **Rules & Skills Bloat Governance (`rules_and_skills_audit` in `doctor`)**: Added `src/analyzers/rules-hygiene.ts` to scan global rules, plugin rules, project rules (`.agent/rules/`, `AGENTS.md`, `GEMINI.md`), and `SKILL.md` frontmatter vs body sizes with symlink realpath deduplication and CJK/ASCII-aware token estimation. Detects `rules_bloat`, `skill_frontmatter_bloat`, `rule_shadow_duplicate`, and `skill_body_oversize` with privacy-safe Top-5 slimming recommendations (`en` / `zh`).
+- **Static MCP Token & Scope Audit (`mcp-audit` & `doctor.mcp_audit`)**: Added `src/analyzers/mcp-audit.ts` and `agycraft-mcp mcp-audit [--cwd <path>] [--lang en|zh|auto] [--json]` (plus `doctor` summary integration) to inspect Global vs Project MCP configs and AGY local schema caches (`<toolName>.json` + `instructions.md`) without spawning or proxying any MCP server. Breaks down per-turn lazy manifest tokens vs eager/on-demand full schema tokens and flags `mcp_heavy_schema`, `mcp_many_tools`, `mcp_shadow_duplicate`, `mcp_functional_overlap`, and `mcp_stale_cache` with zero credential/path leaks.
+- **Verification Suite (`verification/v0.3.2/`)**: Added independent E2E verification, privacy compliance audit, and latency benchmarks for `hook-guard` and `doctor` rules/skills hygiene.
+
+### Changed
+
+- **Subagent Lifecycle Thresholds (`session-lifecycle.ts`)**: Removed `!is_interactive` suppression below `360K` so non-interactive subagents surface `SUGGEST_COMPACT` at `>=150K` tokens and escalate to `URGENT_ROTATE` (`subagent_anomaly: true`) at `>=200K` tokens.
+- **Setup Hook Snippets (`setup.ts`)**: Added `PreToolUse` (`hook-guard`) alongside `Stop` (`hook-check`) in generated `hooks.json` configuration snippets.
+
 ## [0.3.1] - 2026-12-06
 
 ### Added

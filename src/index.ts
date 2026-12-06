@@ -4,9 +4,11 @@ import {
   runDoctor,
   runDoctorCost,
 } from "./cli/doctor.js";
+import { formatMcpAuditReport, runMcpAudit } from "./cli/mcp-audit.js";
 import type { CostSummaryWindow } from "./storage/rollups.js";
 import { runPreflight, formatPreflightReport } from "./cli/preflight.js";
 import { runHookCheck } from "./cli/hook-check.js";
+import { runHookGuard } from "./cli/hook-guard.js";
 import {
   formatHookManageResult,
   runHookDisable,
@@ -120,6 +122,8 @@ function printHelp(): void {
       "  agycraft-mcp [--lang en|zh|auto] Start Stdio MCP Server (default)",
       "  agycraft-mcp doctor [--cost] [--window 5h|24h|7d] [--lang en|zh|auto] [--json]",
       "                                 Run offline preflight & hygiene check or readonly cost breakdown",
+      "  agycraft-mcp mcp-audit [--cwd <path>] [--lang en|zh|auto] [--json]",
+      "                                 Static MCP server & schema token audit (Global vs Project)",
       "  agycraft-mcp preflight [--json] Check live ModelCraft status.json (exits 1 if degraded/429/503)",
       "  agycraft-mcp ignore init [--dir <path>] [--dry-run] [--json]",
       "                                 Initialize or append missing .geminiignore rules",
@@ -129,6 +133,8 @@ function printHelp(): void {
       "                                 Manage Stop / PostInvocation record hook registration",
       "  agycraft-mcp hook-check [--transcript <path>] [--state-file <path>] [--json] [--lang en|zh|auto]",
       "                                 Lightweight O(1) Stop/PostToolUse lifecycle check (always exits 0)",
+      "  agycraft-mcp hook-guard [--transcript <path>] [--state-file <path>] [--lang en|zh|auto]",
+      "                                 PreToolUse in-flight circuit breaker (fail-open, always exits 0)",
       "  agycraft-mcp setup             Print non-destructive, opt-in AGY / Gemini CLI setup snippets",
       "  agycraft-mcp record            Read hook JSON from stdin and append strictly whitelisted numeric metrics",
       "  agycraft-mcp clear-local-data  Safely delete ~/.config/agycraft/usage.jsonl and cache",
@@ -226,6 +232,57 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         console.log(JSON.stringify(report, null, 2));
       } else {
         console.log(formatDoctorReport(report));
+      }
+      return;
+    }
+
+    case "mcp-audit": {
+      if (restArgv.includes("--help") || restArgv.includes("-h")) {
+        console.log(
+          [
+            "agycraft-mcp mcp-audit — Static MCP server & token consumption audit",
+            "",
+            "Usage:",
+            "  agycraft-mcp mcp-audit [--cwd <path>] [--lang en|zh|auto] [--json]",
+            "",
+            "Options:",
+            "  --cwd <path>          Project root to inspect for .mcp.json / .agent/plugins (default: cwd)",
+            "  --lang <en|zh|auto>   Output language (default: auto)",
+            "  --json                Output structured JSON",
+          ].join("\n"),
+        );
+        return;
+      }
+      const asJson = restArgv.includes("--json");
+      let cwdArg: string | undefined;
+      for (let i = 1; i < restArgv.length; i += 1) {
+        const arg = restArgv[i];
+        if (arg === "--cwd") {
+          const val = restArgv[++i];
+          if (!val) {
+            console.error("Missing value for --cwd.");
+            process.exitCode = 1;
+            return;
+          }
+          cwdArg = val;
+        } else if (arg?.startsWith("--cwd=")) {
+          const val = arg.slice("--cwd=".length);
+          if (!val) {
+            console.error("Missing value for --cwd.");
+            process.exitCode = 1;
+            return;
+          }
+          cwdArg = val;
+        }
+      }
+      const auditReport = await runMcpAudit({
+        ...(cwdArg ? { cwd: cwdArg } : {}),
+        ...(langArg ? { lang: langArg } : {}),
+      });
+      if (asJson) {
+        console.log(JSON.stringify(auditReport, null, 2));
+      } else {
+        console.log(formatMcpAuditReport(auditReport));
       }
       return;
     }
@@ -541,6 +598,33 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         }
       } catch {
         // Non-blocking hook: always exit 0
+      }
+      process.exitCode = 0;
+      return;
+    }
+
+    case "hook-guard": {
+      let transcriptPath: string | undefined;
+      let stateFilePath: string | undefined;
+
+      const tIdx = restArgv.indexOf("--transcript");
+      if (tIdx !== -1 && restArgv[tIdx + 1]) {
+        transcriptPath = restArgv[tIdx + 1];
+      }
+      const sIdx = restArgv.indexOf("--state-file");
+      if (sIdx !== -1 && restArgv[sIdx + 1]) {
+        stateFilePath = restArgv[sIdx + 1];
+      }
+
+      try {
+        const decision = await runHookGuard({
+          ...(transcriptPath ? { transcriptPath } : {}),
+          ...(stateFilePath ? { stateFilePath } : {}),
+          ...(langArg ? { lang: langArg } : {}),
+        });
+        console.log(JSON.stringify(decision));
+      } catch {
+        console.log(JSON.stringify({ decision: "allow" }));
       }
       process.exitCode = 0;
       return;

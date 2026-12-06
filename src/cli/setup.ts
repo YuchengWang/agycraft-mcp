@@ -52,12 +52,24 @@ export function buildSetupInstructions(): string {
       2,
     ),
     "",
-    "3. (Optional) Antigravity CLI Hook Recorder (numeric metadata ONLY)",
+    "3. (Optional) Antigravity CLI Hook Recorder & PreToolUse Guard:",
     "   Add to ~/.gemini/config/hooks.json (leaves statusLine untouched):",
     "",
     JSON.stringify(
       {
         hooks: {
+          PreToolUse: [
+            {
+              matcher: ".*",
+              hooks: [
+                {
+                  type: "command",
+                  command: "npx -y agycraft-mcp@latest hook-guard --lang auto",
+                  timeout: 3000,
+                },
+              ],
+            },
+          ],
           PostInvocation: [
             {
               matcher: ".*",
@@ -65,6 +77,18 @@ export function buildSetupInstructions(): string {
                 {
                   type: "command",
                   command: "npx -y agycraft-mcp@latest record",
+                  timeout: 3000,
+                },
+              ],
+            },
+          ],
+          Stop: [
+            {
+              matcher: ".*",
+              hooks: [
+                {
+                  type: "command",
+                  command: "npx -y agycraft-mcp@latest hook-check --lang auto",
                   timeout: 3000,
                 },
               ],

@@ -209,7 +209,7 @@ describe("Session Lifecycle State Machine & Hook Check (P0 + P2)", () => {
     expect(step4.decision.reset_applied).toBe(true);
   });
 
-  it("silences /compact for non-interactive subagents and flags >=200K subagent_anomaly", () => {
+  it("surfaces >=150K SUGGEST_COMPACT and >=200K URGENT_ROTATE with subagent_anomaly for non-interactive subagents", () => {
     const subagent180k = evaluateSessionLifecycle(
       makeMetrics({
         is_interactive: false,
@@ -219,8 +219,8 @@ describe("Session Lifecycle State Machine & Hook Check (P0 + P2)", () => {
       undefined,
       nowMs,
     );
-    expect(subagent180k.decision.action).toBe("HOLD_CACHE");
-    expect(subagent180k.decision.should_notify).toBe(false);
+    expect(subagent180k.decision.action).toBe("SUGGEST_COMPACT");
+    expect(subagent180k.decision.should_notify).toBe(true);
     expect(subagent180k.decision.subagent_anomaly).toBeUndefined();
 
     const subagent210k = evaluateSessionLifecycle(
@@ -232,8 +232,8 @@ describe("Session Lifecycle State Machine & Hook Check (P0 + P2)", () => {
       undefined,
       nowMs,
     );
-    expect(subagent210k.decision.action).toBe("HOLD_CACHE");
-    expect(subagent210k.decision.should_notify).toBe(false);
+    expect(subagent210k.decision.action).toBe("URGENT_ROTATE");
+    expect(subagent210k.decision.should_notify).toBe(true);
     expect(subagent210k.decision.subagent_anomaly).toBe(true);
   });
 
