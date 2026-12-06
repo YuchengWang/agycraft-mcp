@@ -20,12 +20,13 @@
   "tools": [
     {
       "name": "analyze_token_usage",
-      "description": "Analyze local 5h/24h/7d/30d/all token usage, KV cache efficiency, shared-bucket exhaustion risk, session-kind cost attribution (parent, user_subagent, agy_monitor_sonar, agy_monitor_flash_lite, agy_checkpoint), and optional hourly/daily/weekly/monthly time series. 100% local numeric metadata only.",
+      "description": "Measure local token consumption, KV cache hit rate, shadow USD cost, session-kind attribution (parent, user_subagent, agy_monitor_sonar, agy_monitor_flash_lite, agy_checkpoint), and optional time-series rollups across AGY, Claude Code, Codex CLI, and Gemini CLI. Use this tool when you need raw usage metrics or time-series breakdowns; use `get_saving_recommendations` instead when you want optimization advice or runaway loop detection. 100% local numeric metadata only.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "window": {
             "default": "5h",
+            "description": "Time window to aggregate ('5h' for rolling quota window, '24h', '7d', '30d', or 'all').",
             "type": "string",
             "enum": [
               "5h",
@@ -37,6 +38,7 @@
           },
           "granularity": {
             "default": "summary",
+            "description": "Output aggregation level: 'summary' for totals/breakdowns, or 'hourly'/'daily'/'weekly'/'monthly' for time-series buckets.",
             "type": "string",
             "enum": [
               "summary",
@@ -59,6 +61,7 @@
           },
           "product": {
             "default": "all",
+            "description": "Filter usage records by AI coding client ('agy', 'gemini-cli', 'claude-code', 'codex', or 'all').",
             "type": "string",
             "enum": [
               "agy",
@@ -70,6 +73,7 @@
           },
           "scope": {
             "default": "global",
+            "description": "Filter scope: 'global' across all workspaces or 'project' scoped to workspace_dir.",
             "type": "string",
             "enum": [
               "global",
@@ -169,16 +173,17 @@
     },
     {
       "name": "diagnose_error",
-      "description": "Diagnose AGY / Gemini CLI / API errors across 5 fault domains (quota, auth, capacity, mcp, network) plus Structured Output & Function Calling protocol issues. Cross-references local usage & upstream status to provide root cause, copyable fix commands, verify command, don't-dos, and a ModelCraft Deep Link.",
+      "description": "Diagnose Antigravity (AGY), Gemini CLI, Vertex AI, and LLM API errors across 5 fault domains (quota/429, auth/403, capacity/503-504, MCP transport, network/SSL) plus Structured Output & Function Calling protocol issues. Cross-references local usage & upstream status to return root cause, copyable fix commands, verification steps, don't-dos, and a ModelCraft Deep Link. Use only for LLM/API/MCP/GCP runtime errors (not general application syntax or unit-test failures).",
       "inputSchema": {
         "type": "object",
         "properties": {
           "error_text": {
             "type": "string",
             "minLength": 1,
-            "description": "Raw error message or JSON snippet."
+            "description": "Raw error message, HTTP status/stack trace, or JSON error payload (e.g. '429 RESOURCE_EXHAUSTED' or 'UNABLE_TO_VERIFY_LEAF_SIGNATURE')."
           },
           "product": {
+            "description": "Optional client surface where the error occurred ('agy' for Antigravity, 'cli' for Gemini CLI, 'api' for direct SDK/REST, 'web' for console).",
             "type": "string",
             "enum": [
               "agy",
@@ -188,11 +193,12 @@
             ]
           },
           "doctor_summary": {
+            "description": "Optional JSON or text summary from `agycraft-mcp doctor` to enrich local environment attribution.",
             "type": "string"
           },
           "auth_mode": {
             "default": "auto",
-            "description": "Optional auth channel hint ('auto', 'google_oauth', 'gcp_vertex_adc', 'gcp_adc', 'gemini_api_key', 'vertex_express_key', or any registered channel_id).",
+            "description": "Optional auth channel hint ('auto' to infer from local environment, or explicit 'google_oauth', 'gcp_vertex_adc', 'gcp_adc', 'gemini_api_key', 'vertex_express_key', or any registered channel_id).",
             "type": "string"
           },
           "lang": {
@@ -217,7 +223,7 @@
     },
     {
       "name": "lookup_model_guide",
-      "description": "Recommend the right Gemini / Antigravity model or Orchestrator pairing for a task, check deprecation status & shared-bucket cost tier, and optionally inspect official before->after chronicle history.",
+      "description": "Recommend the right Gemini, Antigravity, or Anthropic model (or Orchestrator pairing) for a given task, check deprecation status & shared-bucket cost tier, and optionally inspect official before->after chronicle history.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -231,6 +237,7 @@
           },
           "provider": {
             "default": "all",
+            "description": "Filter recommendations by model provider ('google', 'antigravity', 'anthropic', or 'all').",
             "type": "string",
             "enum": [
               "google",
@@ -241,6 +248,7 @@
           },
           "include_history": {
             "default": false,
+            "description": "When true, include official model release/deprecation chronicle history in the response.",
             "type": "boolean"
           },
           "lang": {

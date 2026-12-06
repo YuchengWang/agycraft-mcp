@@ -291,12 +291,16 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
   // 1. analyze_token_usage
   server.tool(
     "analyze_token_usage",
-    "Analyze local 5h/24h/7d/30d/all token usage, KV cache efficiency, shared-bucket exhaustion risk, session-kind cost attribution (parent, user_subagent, agy_monitor_sonar, agy_monitor_flash_lite, agy_checkpoint), and optional hourly/daily/weekly/monthly time series. 100% local numeric metadata only.",
+    "Measure local token consumption, KV cache hit rate, shadow USD cost, session-kind attribution (parent, user_subagent, agy_monitor_sonar, agy_monitor_flash_lite, agy_checkpoint), and optional time-series rollups across AGY, Claude Code, Codex CLI, and Gemini CLI. Use this tool when you need raw usage metrics or time-series breakdowns; use `get_saving_recommendations` instead when you want optimization advice or runaway loop detection. 100% local numeric metadata only.",
     {
-      window: z.enum(["5h", "24h", "7d", "30d", "all"]).default("5h"),
+      window: z
+        .enum(["5h", "24h", "7d", "30d", "all"])
+        .default("5h")
+        .describe("Time window to aggregate ('5h' for rolling quota window, '24h', '7d', '30d', or 'all')."),
       granularity: z
         .enum(["summary", "hourly", "daily", "weekly", "monthly"])
-        .default("summary"),
+        .default("summary")
+        .describe("Output aggregation level: 'summary' for totals/breakdowns, or 'hourly'/'daily'/'weekly'/'monthly' for time-series buckets."),
       timezone: z
         .string()
         .optional()
@@ -308,8 +312,14 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
         .max(90)
         .default(31)
         .describe("Maximum number of time-series buckets to return (1..90, default: 31)."),
-      product: z.enum(["agy", "gemini-cli", "claude-code", "codex", "all"]).default("all"),
-      scope: z.enum(["global", "project"]).default("global"),
+      product: z
+        .enum(["agy", "gemini-cli", "claude-code", "codex", "all"])
+        .default("all")
+        .describe("Filter usage records by AI coding client ('agy', 'gemini-cli', 'claude-code', 'codex', or 'all')."),
+      scope: z
+        .enum(["global", "project"])
+        .default("global")
+        .describe("Filter scope: 'global' across all workspaces or 'project' scoped to workspace_dir."),
       workspace_dir: z
         .string()
         .optional()
@@ -652,15 +662,24 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
   // 3. diagnose_error
   server.tool(
     "diagnose_error",
-    "Diagnose AGY / Gemini CLI / API errors across 5 fault domains (quota, auth, capacity, mcp, network) plus Structured Output & Function Calling protocol issues. Cross-references local usage & upstream status to provide root cause, copyable fix commands, verify command, don't-dos, and a ModelCraft Deep Link.",
+    "Diagnose Antigravity (AGY), Gemini CLI, Vertex AI, and LLM API errors across 5 fault domains (quota/429, auth/403, capacity/503-504, MCP transport, network/SSL) plus Structured Output & Function Calling protocol issues. Cross-references local usage & upstream status to return root cause, copyable fix commands, verification steps, don't-dos, and a ModelCraft Deep Link. Use only for LLM/API/MCP/GCP runtime errors (not general application syntax or unit-test failures).",
     {
-      error_text: z.string().min(1).describe("Raw error message or JSON snippet."),
-      product: z.enum(["agy", "cli", "api", "web"]).optional(),
-      doctor_summary: z.string().optional(),
+      error_text: z
+        .string()
+        .min(1)
+        .describe("Raw error message, HTTP status/stack trace, or JSON error payload (e.g. '429 RESOURCE_EXHAUSTED' or 'UNABLE_TO_VERIFY_LEAF_SIGNATURE')."),
+      product: z
+        .enum(["agy", "cli", "api", "web"])
+        .optional()
+        .describe("Optional client surface where the error occurred ('agy' for Antigravity, 'cli' for Gemini CLI, 'api' for direct SDK/REST, 'web' for console)."),
+      doctor_summary: z
+        .string()
+        .optional()
+        .describe("Optional JSON or text summary from `agycraft-mcp doctor` to enrich local environment attribution."),
       auth_mode: z
         .string()
         .default("auto")
-        .describe("Optional auth channel hint ('auto', 'google_oauth', 'gcp_vertex_adc', 'gcp_adc', 'gemini_api_key', 'vertex_express_key', or any registered channel_id)."),
+        .describe("Optional auth channel hint ('auto' to infer from local environment, or explicit 'google_oauth', 'gcp_vertex_adc', 'gcp_adc', 'gemini_api_key', 'vertex_express_key', or any registered channel_id)."),
       lang: z
         .enum(["en", "zh", "auto"])
         .default("auto")
@@ -733,12 +752,18 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
   // 4. lookup_model_guide
   server.tool(
     "lookup_model_guide",
-    "Recommend the right Gemini / Antigravity model or Orchestrator pairing for a task, check deprecation status & shared-bucket cost tier, and optionally inspect official before->after chronicle history.",
+    "Recommend the right Gemini, Antigravity, or Anthropic model (or Orchestrator pairing) for a given task, check deprecation status & shared-bucket cost tier, and optionally inspect official before->after chronicle history.",
     {
       task: z.string().optional().describe("Task description (e.g. 'architecture', 'multi-file refactor', 'quick qa', 'batch')."),
       model_id: z.string().optional().describe("Specific model id, api_model_id, or codename (e.g. 'neon', 'hydrogen', 'argon', 'gemini-3.8-flash')."),
-      provider: z.enum(["google", "antigravity", "anthropic", "all"]).default("all"),
-      include_history: z.boolean().default(false),
+      provider: z
+        .enum(["google", "antigravity", "anthropic", "all"])
+        .default("all")
+        .describe("Filter recommendations by model provider ('google', 'antigravity', 'anthropic', or 'all')."),
+      include_history: z
+        .boolean()
+        .default(false)
+        .describe("When true, include official model release/deprecation chronicle history in the response."),
       lang: z
         .enum(["en", "zh", "auto"])
         .default("auto")
