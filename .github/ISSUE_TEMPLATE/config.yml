@@ -1,5 +1,8 @@
 blank_issues_enabled: true
 contact_links:
+  - name: Community Discussions (Q&A, Ideas & Show and Tell)
+    url: https://github.com/YuchengWang/agycraft-mcp/discussions
+    about: Ask questions, propose new IDE/agent adapters, or share token-saving case studies
   - name: ModelCraft Data & Status Catalog
     url: https://yuchengwang.github.io/modelcraft-data/
     about: Inspect live ecosystem status, model catalog, and curated error rules

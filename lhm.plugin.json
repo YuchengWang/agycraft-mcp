@@ -331,7 +331,36 @@
       "execution": {
         "taskSupport": "forbidden"
       }
+    },
+    {
+      "name": "audit_environment",
+      "description": "Run a 100% local static audit of MCP servers (per-turn lazy manifest vs full-schema tokens, dead local entrypoints, duplicate scopes, stale caches) and workspace rules/skills hygiene without spawning any MCP subprocesses or reading secrets. Call this when asked to audit MCP config, rules/skills overhead, or environment health.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cwd": {
+            "description": "Workspace root directory to scan for project MCP configs, rules, and skills (defaults to current working directory).",
+            "type": "string"
+          },
+          "lang": {
+            "description": "Response language ('en' or 'zh'). Auto-detected if omitted.",
+            "type": "string",
+            "enum": [
+              "en",
+              "zh"
+            ]
+          },
+          "include_details": {
+            "description": "When true, include per-server MCP breakdowns and full doctor check items. Defaults to false for a compact summary.",
+            "type": "boolean"
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
     }
   ],
-  "version": "0.4.0"
+  "version": "0.4.1"
 }

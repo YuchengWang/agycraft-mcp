@@ -465,4 +465,76 @@ describe("mcp-audit analyzer & CLI", () => {
       expect(serialized).not.toContain(secret);
     }
   });
+
+  it("detects dead local entrypoints, deduplicates cross-platform heavy warnings, and prints source_label", async () => {
+    const tmpRoot = await mkdtemp(join(tmpdir(), "agycraft-mcp-dead-"));
+    try {
+      const homeDir = join(tmpRoot, "home");
+      const geminiDir = join(homeDir, ".gemini");
+      const agyDir = join(geminiDir, "antigravity");
+      const cursorDir = join(homeDir, ".cursor");
+      const cacheDir = join(geminiDir, "antigravity-cli", "mcp", "cua");
+      const projectDir = join(tmpRoot, "proj");
+
+      await mkdir(agyDir, { recursive: true });
+      await mkdir(cursorDir, { recursive: true });
+      await mkdir(cacheDir, { recursive: true });
+      await mkdir(projectDir, { recursive: true });
+
+      const bigSchema = JSON.stringify({
+        name: "huge_tool",
+        description: "x".repeat(50_000),
+      });
+      await writeFile(join(cacheDir, "huge_tool.json"), bigSchema, "utf8");
+
+      await writeFile(
+        join(agyDir, "mcp_config.json"),
+        JSON.stringify({
+          mcpServers: {
+            cua: { command: "npx", args: ["-y", "cua-mcp"] },
+            dead_srv: {
+              command: "python3",
+              args: [join(projectDir, "src/missing_mcp.py")],
+            },
+          },
+        }),
+        "utf8",
+      );
+      await writeFile(
+        join(cursorDir, "mcp.json"),
+        JSON.stringify({
+          mcpServers: {
+            cua: { command: "npx", args: ["-y", "cua-mcp"] },
+          },
+        }),
+        "utf8",
+      );
+
+      const report = await runMcpAudit({
+        cwd: projectDir,
+        homeDir,
+        geminiDir,
+        claudeJsonPath: join(homeDir, ".claude.json"),
+        codexConfigPath: join(homeDir, ".codex", "config.toml"),
+        cursorMcpPath: join(cursorDir, "mcp.json"),
+        lang: "en",
+      });
+
+      const deadSrv = report.global.servers.find((s) => s.name === "dead_srv")!;
+      expect(deadSrv.dead_entrypoint).toBe(true);
+      expect(deadSrv.dead_entrypoint_target).toBe("./src/missing_mcp.py");
+      expect(report.checks.some((c) => c.id === "mcp_dead_entrypoint")).toBe(true);
+
+      // Cross-platform dedupe: cua appears in both agy & cursor, but heavy warning counts it once
+      const heavyCheck = report.checks.find((c) => c.id === "mcp_heavy_schema");
+      expect(heavyCheck?.title).toContain("1 server(s)");
+
+      const formatted = formatMcpAuditReport(report, "en");
+      expect(formatted).toContain("(~/.gemini/antigravity/mcp_config.json)");
+      expect(formatted).toContain("[DEAD ENTRYPOINT]");
+      expect(formatted).toContain("./src/missing_mcp.py");
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

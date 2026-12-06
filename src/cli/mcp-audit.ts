@@ -40,9 +40,21 @@ function formatServerLines(srv: AuditedMcpServer, locale: SupportedLocale): stri
       : "disabled";
   const scopeTag = srv.plugin_name ? `${srv.scope}:${srv.plugin_name}` : srv.scope;
   const cacheTag = srv.has_cache ? "" : locale === "zh" ? " [无本地缓存]" : " [no-cache]";
+  const deadTag = srv.dead_entrypoint
+    ? locale === "zh"
+      ? " [入口失效]"
+      : " [DEAD ENTRYPOINT]"
+    : "";
   const lines = [
-    `  - ${srv.name} [${srv.platform} | ${scopeTag} | ${statusTag}]${cacheTag}: ${srv.tool_count} tools | per-turn ~${srv.effective_per_turn_tokens.toLocaleString()} tok | full-schema ~${srv.full_schema_tokens.toLocaleString()} tok | instructions ~${srv.instructions_tokens.toLocaleString()} tok`,
+    `  - ${srv.name} [${srv.platform} | ${scopeTag} | ${statusTag}]${cacheTag}${deadTag} (${srv.source_label}): ${srv.tool_count} tools | per-turn ~${srv.effective_per_turn_tokens.toLocaleString()} tok | full-schema ~${srv.full_schema_tokens.toLocaleString()} tok | instructions ~${srv.instructions_tokens.toLocaleString()} tok`,
   ];
+  if (srv.dead_entrypoint && srv.dead_entrypoint_target) {
+    lines.push(
+      locale === "zh"
+        ? `      失效入口: ${srv.dead_entrypoint_target}`
+        : `      Dead entrypoint: ${srv.dead_entrypoint_target}`,
+    );
+  }
   if (srv.top_heavy_tools.length > 0) {
     const topTools = srv.top_heavy_tools
       .map((t) => `${t.name} (~${t.tokens.toLocaleString()} tok)`)

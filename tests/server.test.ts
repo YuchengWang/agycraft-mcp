@@ -60,6 +60,7 @@ describe("MCP Server (5 tools end-to-end)", () => {
     const names = listed.tools.map((t) => t.name).sort();
     expect(names).toEqual([
       "analyze_token_usage",
+      "audit_environment",
       "diagnose_error",
       "get_ecosystem_status",
       "get_saving_recommendations",
@@ -860,5 +861,25 @@ describe("MCP Server (5 tools end-to-end)", () => {
     } finally {
       await rm(isoDir, { recursive: true, force: true });
     }
+  });
+
+  it("exposes audit_environment tool returning local MCP and rules hygiene summary", async () => {
+    const listed = await client.listTools();
+    const auditTool = listed.tools.find((t) => t.name === "audit_environment");
+    expect(auditTool).toBeDefined();
+
+    const res = await client.callTool({
+      name: "audit_environment",
+      arguments: {
+        cwd: tempDir,
+        lang: "en",
+        include_details: false,
+      },
+    });
+    const json = JSON.parse((res.content as Array<{ text: string }>)[0]!.text);
+    expect(json).toHaveProperty("status");
+    expect(json).toHaveProperty("mcp_summary");
+    expect(json).toHaveProperty("rules_hygiene");
+    expect(json).not.toHaveProperty("global_servers");
   });
 });

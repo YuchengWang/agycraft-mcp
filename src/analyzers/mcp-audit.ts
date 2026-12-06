@@ -1,6 +1,6 @@
-import { readdir, readFile, realpath } from "node:fs/promises";
+import { access, readdir, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import type { SupportedLocale } from "../i18n.js";
 import { estimateTokens } from "./rules-hygiene.js";
 
@@ -40,6 +40,8 @@ export interface AuditedMcpServer {
   on_demand_load_tokens: number;
   effective_per_turn_tokens: number;
   top_heavy_tools: McpHeavyTool[];
+  dead_entrypoint?: boolean;
+  dead_entrypoint_target?: string;
 }
 
 export interface McpDimensionSummary {
@@ -64,7 +66,8 @@ export interface McpAuditCheck {
     | "mcp_many_tools"
     | "mcp_shadow_duplicate"
     | "mcp_functional_overlap"
-    | "mcp_stale_cache";
+    | "mcp_stale_cache"
+    | "mcp_dead_entrypoint";
   severity: McpAuditSeverity;
   title: string;
   detail: string;
@@ -116,6 +119,8 @@ interface DiscoveredMcpServer {
   source_label: string;
   enabled: boolean;
   explicitMode?: McpLoadingMode;
+  command?: string;
+  args?: string[];
 }
 
 interface CachedMcpSchema {
@@ -257,6 +262,10 @@ function extractServersFromMcpObject(
       }
     }
     const explicitMode = parseLoadingModeHint(entry);
+    const command = typeof entry.command === "string" ? entry.command.trim() : undefined;
+    const args = Array.isArray(entry.args)
+      ? entry.args.filter((a): a is string => typeof a === "string")
+      : undefined;
 
     out.push({
       name,
@@ -267,6 +276,8 @@ function extractServersFromMcpObject(
       source_label: sourceLabel,
       enabled,
       ...(explicitMode ? { explicitMode } : {}),
+      ...(command ? { command } : {}),
+      ...(args && args.length > 0 ? { args } : {}),
     });
   }
   return out;
@@ -537,9 +548,104 @@ function matchCacheForServer(
   return undefined;
 }
 
+function isExplicitFilesystemPath(value: string): boolean {
+  if (!value || value.startsWith("http://") || value.startsWith("https://")) {
+    return false;
+  }
+  return (
+    value.startsWith("/") ||
+    value.startsWith("~/") ||
+    value.startsWith("./") ||
+    value.startsWith("../") ||
+    value.startsWith(".\\") ||
+    value.startsWith("..\\") ||
+    /^[A-Za-z]:[\\/]/.test(value)
+  );
+}
+
+function resolveConfiguredPath(value: string, cwd: string, homeDir: string): string {
+  if (value.startsWith("~/")) {
+    return join(homeDir, value.slice(2));
+  }
+  if (isAbsolute(value)) {
+    return value;
+  }
+  return resolve(cwd, value);
+}
+
+function redactPathForAudit(value: string, cwd: string, homeDir: string): string {
+  const normalizedHome = homeDir.endsWith("/") ? homeDir.slice(0, -1) : homeDir;
+  const normalizedCwd = cwd.endsWith("/") ? cwd.slice(0, -1) : cwd;
+  if (normalizedCwd && (value === normalizedCwd || value.startsWith(`${normalizedCwd}/`))) {
+    const rel = value.slice(normalizedCwd.length);
+    return rel ? `.${rel}` : ".";
+  }
+  if (normalizedHome && (value === normalizedHome || value.startsWith(`${normalizedHome}/`))) {
+    const rel = value.slice(normalizedHome.length);
+    return rel ? `~${rel}` : "~";
+  }
+  return "<external-path>";
+}
+
+async function pathExists(filePath: string): Promise<boolean> {
+  try {
+    await access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const PACKAGE_RUNNER_COMMANDS = new Set(["npx", "uvx", "bunx", "pnpx", "docker", "podman"]);
+
+async function checkDeadEntrypoint(
+  server: DiscoveredMcpServer,
+  cwd: string,
+  homeDir: string,
+): Promise<{ dead: boolean; target?: string }> {
+  if (!server.command) {
+    return { dead: false };
+  }
+  if (isExplicitFilesystemPath(server.command)) {
+    const resolvedCmd = resolveConfiguredPath(server.command, cwd, homeDir);
+    if (!(await pathExists(resolvedCmd))) {
+      return { dead: true, target: redactPathForAudit(resolvedCmd, cwd, homeDir) };
+    }
+  }
+  const cmdBase = basename(server.command).replace(/\.(exe|cmd|bat)$/i, "");
+  if (!PACKAGE_RUNNER_COMMANDS.has(cmdBase) && server.args) {
+    for (const arg of server.args) {
+      if (arg.startsWith("-")) {
+        continue;
+      }
+      if (isExplicitFilesystemPath(arg)) {
+        const resolvedArg = resolveConfiguredPath(arg, cwd, homeDir);
+        if (!(await pathExists(resolvedArg))) {
+          return { dead: true, target: redactPathForAudit(resolvedArg, cwd, homeDir) };
+        }
+        break;
+      }
+    }
+  }
+  return { dead: false };
+}
+
+function dedupeActiveServersAcrossPlatforms(servers: AuditedMcpServer[]): AuditedMcpServer[] {
+  const byKey = new Map<string, AuditedMcpServer>();
+  for (const srv of servers) {
+    const key = srv.cache_dir_name ?? srv.name;
+    const existing = byKey.get(key);
+    if (!existing || (existing.platform !== "agy" && srv.platform === "agy")) {
+      byKey.set(key, srv);
+    }
+  }
+  return Array.from(byKey.values());
+}
+
 function buildAuditedServer(
   server: DiscoveredMcpServer,
   cache: CachedMcpSchema | undefined,
+  entrypointCheck?: { dead: boolean; target?: string },
 ): AuditedMcpServer {
   const hasCache = cache !== undefined;
   const toolCount = cache?.toolCount ?? 0;
@@ -602,6 +708,12 @@ function buildAuditedServer(
     on_demand_load_tokens: onDemandLoadTokens,
     effective_per_turn_tokens: effectivePerTurnTokens,
     top_heavy_tools: cache?.topHeavyTools ?? [],
+    ...(entrypointCheck?.dead
+      ? {
+          dead_entrypoint: true,
+          ...(entrypointCheck.target ? { dead_entrypoint_target: entrypointCheck.target } : {}),
+        }
+      : {}),
   };
 }
 
@@ -780,7 +892,8 @@ export async function analyzeMcpAudit(
     if (cache) {
       matchedCacheDirs.add(cache.dirName);
     }
-    const audited = buildAuditedServer(srv, cache);
+    const entrypointCheck = await checkDeadEntrypoint(srv, cwd, homeDir);
+    const audited = buildAuditedServer(srv, cache, entrypointCheck);
     if (srv.dimension === "global") {
       globalServers.push(audited);
     } else {
@@ -826,16 +939,18 @@ export async function analyzeMcpAudit(
     ),
   );
 
-  const functionalOverlaps = detectFunctionalOverlaps(allActive);
-  const heavyServers = allActive.filter(
+  const dedupedActive = dedupeActiveServersAcrossPlatforms(allActive);
+  const functionalOverlaps = detectFunctionalOverlaps(dedupedActive);
+  const heavyServers = dedupedActive.filter(
     (s) => s.full_schema_tokens >= MCP_HEAVY_SCHEMA_WARN_TOKENS,
   );
   const criticalHeavyServers = heavyServers.filter(
     (s) => s.full_schema_tokens >= MCP_HEAVY_SCHEMA_ERROR_TOKENS,
   );
-  const manyToolServers = allActive.filter(
+  const manyToolServers = dedupedActive.filter(
     (s) => s.tool_count >= MCP_MANY_TOOLS_WARN_COUNT,
   );
+  const deadEntrypointServers = allActive.filter((s) => s.dead_entrypoint);
 
   const checks: McpAuditCheck[] = [];
   const recommendations: string[] = [];
@@ -942,6 +1057,35 @@ export async function analyzeMcpAudit(
       locale === "zh"
         ? `功能重叠提示 (${overlapText}): 按当前任务保留主力工具即可，减少每轮清单体积。`
         : `Functional overlap (${overlapText}): disable unused overlapping servers to keep context lean.`,
+    );
+  }
+
+  if (deadEntrypointServers.length > 0) {
+    const deadList = deadEntrypointServers
+      .map((s) =>
+        s.dead_entrypoint_target ? `${s.name} (${s.dead_entrypoint_target})` : s.name,
+      )
+      .join(", ");
+    checks.push({
+      id: "mcp_dead_entrypoint",
+      severity: "warn",
+      title:
+        locale === "zh"
+          ? `发现失效的本地 MCP 入口 (${deadEntrypointServers.length} 个)`
+          : `Dead local MCP entrypoint(s) detected (${deadEntrypointServers.length})`,
+      detail:
+        locale === "zh"
+          ? `以下已启用的 MCP 指向的本地命令或脚本文件不存在: ${deadList}。`
+          : `Enabled MCP server(s) point to a missing local command or script: ${deadList}.`,
+      fix_hint:
+        locale === "zh"
+          ? "请修复其 mcp_config.json 中的 command/args 路径，或删除该失效配置。"
+          : "Fix the command/args path in mcp_config.json or remove the stale entry.",
+    });
+    recommendations.push(
+      locale === "zh"
+        ? `清理失效入口 (${deadList}): 避免每次启动时尝试拉起不存在的本地服务。`
+        : `Remove or fix dead MCP entrypoint(s) (${deadList}).`,
     );
   }
 

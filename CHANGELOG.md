@@ -5,6 +5,23 @@ All notable changes to `agycraft-mcp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-07
+
+### Added
+
+- **New `audit_environment` MCP Tool (`src/server.ts`)**: Exposed local static MCP auditing (`runMcpAudit`) and workspace rules/skills hygiene + preflight checks (`runDoctor` with `skipBinaryChecks: true`) as the 6th registered MCP tool, supporting `cwd`, `lang`, and `include_details` with zero subprocesses or secret inspection.
+- **Dead Local Entrypoint Detection & Config Source Attribution (`src/analyzers/mcp-audit.ts`, `src/cli/mcp-audit.ts`)**: Added `mcp_dead_entrypoint` checks (`[DEAD ENTRYPOINT]` / `[入口失效]`) using `existsSync`/`access` on local `command` and script `args` with strict path redaction (`~/...`, `./...`, or `<external-path>`), and printed each server's `source_label` in the formatted `mcp-audit` report.
+- **Automated LobeHub Marketplace Release Sync (`.github/workflows/publish.yml`, `lhm.plugin.json`)**: Integrated `lhm plugin init` + `lhm plugin update` into the GitHub release workflow alongside npm, Official MCP Registry, and Glama auto-sync.
+
+### Changed
+
+- **Tool Schema Descriptions & Disambiguation (`src/server.ts`)**: Added `.describe(...)` documentation to all tool `inputSchema` parameters and clarified disambiguation boundaries across `analyze_token_usage`, `diagnose_error`, and `lookup_model_guide` for MCP directory indexing and TDQS quality.
+- **Test Coverage**: Expanded test suite to **17/17** test files and **170/170** passing tests, covering dead entrypoint redaction, cross-platform deduplication, and `audit_environment` end-to-end tool registration/execution.
+
+### Fixed
+
+- **Cross-Platform Heavy/Many-Tools Deduplication (`src/analyzers/mcp-audit.ts`)**: Deduplicated active MCP servers by server/cache identity before evaluating `mcp_heavy_schema`, `mcp_many_tools`, and `mcp_functional_overlap`, preventing duplicate warnings when the same server (e.g. `cua`) is configured across multiple clients (`agy` and `cursor`).
+
 ## [0.4.0] - 2026-12-06
 
 ### Added

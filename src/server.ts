@@ -27,6 +27,8 @@ import { analyzeTokenWindow, resolveDataMode } from "./analyzers/token-window.js
 import { analyzeAntipatterns } from "./analyzers/antipatterns.js";
 import { diagnoseError } from "./analyzers/error-diagnoser.js";
 import { computeResetCountdown } from "./analyzers/countdown.js";
+import { runDoctor } from "./cli/doctor.js";
+import { runMcpAudit } from "./cli/mcp-audit.js";
 import { SnapshotClient } from "./remote/snapshot-client.js";
 import { isReadonlyEnv, queryRollups } from "./storage/rollups.js";
 import {
@@ -1096,6 +1098,103 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
               null,
               2,
             ),
+          },
+        ],
+      };
+    },
+  );
+
+  // 6. audit_environment
+  server.registerTool(
+    "audit_environment",
+    {
+      description:
+        "Run a 100% local static audit of MCP servers (per-turn lazy manifest vs full-schema tokens, dead local entrypoints, duplicate scopes, stale caches) and workspace rules/skills hygiene without spawning any MCP subprocesses or reading secrets. Call this when asked to audit MCP config, rules/skills overhead, or environment health.",
+      inputSchema: {
+        cwd: z
+          .string()
+          .optional()
+          .describe(
+            "Workspace root directory to scan for project MCP configs, rules, and skills (defaults to current working directory).",
+          ),
+        lang: z
+          .enum(["en", "zh"])
+          .optional()
+          .describe("Response language ('en' or 'zh'). Auto-detected if omitted."),
+        include_details: z
+          .boolean()
+          .optional()
+          .describe(
+            "When true, include per-server MCP breakdowns and full doctor check items. Defaults to false for a compact summary.",
+          ),
+      },
+    },
+    async ({ cwd, lang, include_details = false }) => {
+      const effectiveLocale = resolveLocale(lang);
+      const targetCwd = cwd ?? process.cwd();
+      const [doctorReport, mcpReport] = await Promise.all([
+        runDoctor({ cwd: targetCwd, lang: effectiveLocale, skipBinaryChecks: true }),
+        runMcpAudit({ cwd: targetCwd, lang: effectiveLocale }),
+      ]);
+
+      const nonOkChecks = doctorReport.checks.filter((c) => c.severity !== "ok");
+      const overallStatus =
+        doctorReport.summary.error > 0
+          ? "error"
+          : doctorReport.summary.warn > 0
+            ? "warn"
+            : "ok";
+      const deadEntrypoints = [...mcpReport.global.servers, ...mcpReport.project.servers]
+        .filter((s) => s.dead_entrypoint)
+        .map((s) => ({
+          name: s.name,
+          platform: s.platform,
+          source_label: s.source_label,
+          ...(s.dead_entrypoint_target ? { target: s.dead_entrypoint_target } : {}),
+        }));
+
+      const payload = {
+        locale: effectiveLocale,
+        status: overallStatus,
+        summary: doctorReport.summary,
+        mcp_summary: {
+          ...mcpReport.combined,
+          global_enabled: mcpReport.global.enabled_count,
+          global_configured: mcpReport.global.configured_count,
+          project_enabled: mcpReport.project.enabled_count,
+          project_configured: mcpReport.project.configured_count,
+          shadow_duplicates: mcpReport.shadow_duplicates,
+          functional_overlaps: mcpReport.functional_overlaps,
+          stale_caches_count: mcpReport.stale_caches.length,
+          dead_entrypoints: deadEntrypoints,
+        },
+        rules_hygiene: doctorReport.rules_and_skills_audit
+          ? {
+              total_rules_count: doctorReport.rules_and_skills_audit.totals.rule_files,
+              total_skills_count: doctorReport.rules_and_skills_audit.totals.skill_files,
+              always_loaded_tokens: doctorReport.rules_and_skills_audit.totals.rules_tokens,
+              skill_frontmatter_tokens:
+                doctorReport.rules_and_skills_audit.totals.skill_frontmatter_tokens,
+              total_resident_tokens: doctorReport.rules_and_skills_audit.totals.resident_tokens,
+            }
+          : null,
+        mcp_checks: mcpReport.checks,
+        doctor_issues: include_details ? doctorReport.checks : nonOkChecks,
+        recommendations: mcpReport.recommendations,
+        ...(include_details
+          ? {
+              global_servers: mcpReport.global.servers,
+              project_servers: mcpReport.project.servers,
+              stale_caches: mcpReport.stale_caches,
+            }
+          : {}),
+      };
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(payload, null, 2),
           },
         ],
       };

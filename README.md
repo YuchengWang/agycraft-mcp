@@ -1,6 +1,6 @@
 # agycraft-mcp
 
-[![npm version](https://img.shields.io/npm/v/agycraft-mcp)](https://www.npmjs.com/package/agycraft-mcp) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)<br>
+[![npm version](https://img.shields.io/npm/v/agycraft-mcp)](https://www.npmjs.com/package/agycraft-mcp) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![GitHub Discussions](https://img.shields.io/github/discussions/YuchengWang/agycraft-mcp)](https://github.com/YuchengWang/agycraft-mcp/discussions)<br>
 [![Agycraft MCP on mcprush](https://mcprush.com/badge/agycraft-mcp/score.svg)](https://mcprush.com/to/agycraft-mcp?ref=badge) [![Glama](https://img.shields.io/badge/Glama-MCP_Directory-6366f1)](https://glama.ai/mcp/servers/YuchengWang/agycraft-mcp) [![LobeHub MCP](https://lobehub.com/badge/mcp/yuchengwang-agycraft-mcp)](https://lobehub.com/mcp/yuchengwang-agycraft-mcp)
 
 Privacy-first local MCP server, runtime circuit breaker & offline CLI doctor for AI coding agents — part of the [ModelCraft](https://modelcraft.dev) open-source ecosystem. Available on [npm](https://www.npmjs.com/package/agycraft-mcp), [GitHub](https://github.com/YuchengWang/agycraft-mcp), Official MCP Registry (`io.github.YuchengWang/agycraft-mcp`), [Glama](https://glama.ai/mcp/servers/YuchengWang/agycraft-mcp), [LobeHub](https://lobehub.com/mcp/yuchengwang-agycraft-mcp), and [MCPRush](https://mcprush.com/yuchengwang/agycraft-mcp).
@@ -9,7 +9,7 @@ Privacy-first local MCP server, runtime circuit breaker & offline CLI doctor for
 
 ## Why agycraft-mcp?
 
-- **Preflight, Rules & MCP Hygiene (`doctor`, `mcp-audit`, `preflight`)**: Catch broken configs, bloated global/project rules (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/*.mdc`, `SKILL.md` frontmatter), and heavy MCP schemas across **AGY, Claude Code, Codex, and Cursor** *before* your session stalls — without proxying or spawning any MCP server.
+- **Preflight, Rules & MCP Hygiene (`audit_environment`, `doctor`, `mcp-audit`, `preflight`)**: Catch broken configs, dead local MCP entrypoints, bloated global/project rules (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/*.mdc`, `SKILL.md` frontmatter), and heavy MCP schemas across **AGY, Claude Code, Codex, and Cursor** *before* your session stalls — without proxying or spawning any MCP server.
 - **In-Flight `PreToolUse` Circuit Breaker (`hook-guard`)**: Real-time Fail-Open watchdog for **AGY** and **Claude Code** (`--format auto|agy|claude-code`) that breaks consecutive polling loops (`>=3`), `sleep`/missing-timeout shell calls, consecutive tail tool errors, and `>=200K` subagent / `>=400K` main-session token spikes.
 - **Multi-Platform Token, Rollup & Subagent Audit (`analyze_token_usage`)**: Track `5h`–`all` consumption across **AGY, Claude Code, Codex CLI, and Gemini CLI** (`product: "all"`), with `parent` vs subagent attribution (`by_session_kind`), KV cache audit, and shadow USD cost estimates.
 - **Quota-Saving Prescriptions (`get_saving_recommendations`)**: Detect long-session snowballs, runaway polling loops, heavy-model mismatches, and missing `.geminiignore` exclusions — returning `behavior_summary` and `executive_summary` in one call.
@@ -41,12 +41,13 @@ Privacy-first local MCP server, runtime circuit breaker & offline CLI doctor for
 | **`diagnose_error`** | MCP Tool | AGY, Gemini CLI, Vertex AI | 429/403/503/MCP/SSL & GCP fault rules with copyable fix commands |
 | **`lookup_model_guide`** | MCP Tool | AGY, Gemini, Claude, OpenAI/Codex | Model selection, orchestrator pairings, deprecation alerts |
 | **`get_ecosystem_status`** | MCP Tool | AGY, Gemini CLI | Live upstream status, mixed-auth context, reset countdowns |
+| **`audit_environment`** | MCP Tool | AGY, Claude Code, Codex, Gemini CLI, Cursor | Native local static audit of MCP token overhead, dead entrypoints, duplicates, & rules/skills hygiene |
 | **`doctor`** | CLI | AGY, Claude Code, Codex, Gemini CLI, Cursor | Config/channel isolation + `rules_and_skills_audit` + `mcp_audit` summary + `--cost` |
 | **`mcp-audit`** | CLI | AGY, Claude Code, Codex, Cursor | Global vs Project MCP token breakdown (lazy manifest vs full schema), duplicates, stale caches |
 | **`hook-guard`** | CLI | AGY, Claude Code | Fail-Open `PreToolUse` circuit breaker (polling loops, `sleep`/async guards, tail errors, `>=200K` subagent gate) |
 | **`preflight`** | CLI | AGY, Gemini CLI | Live cloud `status.json` gate (exits `1` on outage/degradation) |
 
-> **Contributions Welcome**: Verified PRs (with unit tests & real-host / sandbox verification logs) adding collectors or hook adapters for **Cursor, Windsurf, Cline**, or other MCP clients are very welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
+> **Contributions & Community Welcome**: Join **[GitHub Discussions](https://github.com/YuchengWang/agycraft-mcp/discussions)** for Q&A, adapter ideas, and token-saving case studies! Verified PRs (with unit tests & sanitized verification logs) adding collectors or hook adapters for **Cursor, Windsurf, Cline**, or other MCP clients are very welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Privacy & Compliance Architecture (100% Auditable)
 
@@ -71,7 +72,7 @@ For full installation options, Gemini CLI / JSON config (`mcp_config.json` / `se
 | :--- | :--- |
 | `agycraft-mcp` | Start Stdio MCP Server (default) |
 | `agycraft-mcp doctor [--auth-mode <channel>] [--json]` | Run offline preflight, channel isolation, rules/skills hygiene (`rules_and_skills_audit`), & MCP summary checks |
-| `agycraft-mcp mcp-audit [--cwd <path>] [--lang en\|zh\|auto] [--json]` | Static Global vs Project MCP audit (token breakdown, heavy schemas, shadow duplicates, stale caches) across AGY, Claude Code, Codex, & Cursor |
+| `agycraft-mcp mcp-audit [--cwd <path>] [--lang en\|zh\|auto] [--json]` | Static Global vs Project MCP audit (token breakdown, source paths, dead local entrypoints, heavy schemas, shadow duplicates, stale caches) across AGY, Claude Code, Codex, & Cursor |
 | `agycraft-mcp hook-guard [--format auto\|agy\|claude-code] [--lang en\|zh\|auto]` | `PreToolUse` Fail-Open circuit breaker (polling loops, `sleep`/async guards, tail errors, subagent `>=200K` gate) |
 | `agycraft-mcp doctor --cost [--window 5h\|24h\|7d\|30d\|all] [--json]` | Inspect readonly cost breakdown by Canonical Model × Auth Mode (`Shadow Cost` vs `Estimated GCP / API Spend`) |
 | `agycraft-mcp preflight [--json]` | Live cloud status guard against `status.json`; exits `1` on degraded/incident/429/503/timeout |
@@ -88,6 +89,7 @@ For full installation options, Gemini CLI / JSON config (`mcp_config.json` / `se
 | `diagnose_error` | Channel-isolated error attribution & copyable fix commands | `error_text` (required), `product`, `auth_mode`, `doctor_summary`, `lang` |
 | `lookup_model_guide` | Model selection, orchestrator pairings, & deprecation alerts | `task`, `model_id`, `provider`, `include_history`, `lang` |
 | `get_ecosystem_status` | Live upstream status, mixed-auth context, & reset countdowns | `plan`, `product`, `scope`, `workspace_dir`, `auth_mode`, `lang` |
+| `audit_environment` | Static local MCP & rules/skills hygiene audit (overhead, dead entrypoints, duplicates) | `cwd`, `lang`, `include_details` |
 
 ## Development
 
