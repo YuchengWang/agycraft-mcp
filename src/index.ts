@@ -8,7 +8,11 @@ import { formatMcpAuditReport, runMcpAudit } from "./cli/mcp-audit.js";
 import type { CostSummaryWindow } from "./storage/rollups.js";
 import { runPreflight, formatPreflightReport } from "./cli/preflight.js";
 import { runHookCheck } from "./cli/hook-check.js";
-import { runHookGuard } from "./cli/hook-guard.js";
+import {
+  formatHookGuardDecision,
+  runHookGuardFormatted,
+  type HookGuardFormat,
+} from "./cli/hook-guard.js";
 import {
   formatHookManageResult,
   runHookDisable,
@@ -133,8 +137,8 @@ function printHelp(): void {
       "                                 Manage Stop / PostInvocation record hook registration",
       "  agycraft-mcp hook-check [--transcript <path>] [--state-file <path>] [--json] [--lang en|zh|auto]",
       "                                 Lightweight O(1) Stop/PostToolUse lifecycle check (always exits 0)",
-      "  agycraft-mcp hook-guard [--transcript <path>] [--state-file <path>] [--lang en|zh|auto]",
-      "                                 PreToolUse in-flight circuit breaker (fail-open, always exits 0)",
+      "  agycraft-mcp hook-guard [--format auto|agy|claude-code] [--transcript <path>] [--state-file <path>] [--lang en|zh|auto]",
+      "                                 PreToolUse in-flight circuit breaker for AGY & Claude Code (fail-open, always exits 0)",
       "  agycraft-mcp setup             Print non-destructive, opt-in AGY / Gemini CLI setup snippets",
       "  agycraft-mcp record            Read hook JSON from stdin and append strictly whitelisted numeric metrics",
       "  agycraft-mcp clear-local-data  Safely delete ~/.config/agycraft/usage.jsonl and cache",
@@ -606,25 +610,47 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     case "hook-guard": {
       let transcriptPath: string | undefined;
       let stateFilePath: string | undefined;
+      let formatArg: HookGuardFormat = "auto";
 
-      const tIdx = restArgv.indexOf("--transcript");
-      if (tIdx !== -1 && restArgv[tIdx + 1]) {
-        transcriptPath = restArgv[tIdx + 1];
-      }
-      const sIdx = restArgv.indexOf("--state-file");
-      if (sIdx !== -1 && restArgv[sIdx + 1]) {
-        stateFilePath = restArgv[sIdx + 1];
+      for (let i = 1; i < restArgv.length; i += 1) {
+        const arg = restArgv[i];
+        if (arg === "--transcript" && restArgv[i + 1]) {
+          transcriptPath = restArgv[++i];
+        } else if (arg === "--state-file" && restArgv[i + 1]) {
+          stateFilePath = restArgv[++i];
+        } else if (arg === "--format" || arg?.startsWith("--format=")) {
+          const val =
+            arg === "--format"
+              ? restArgv[++i]
+              : arg.slice("--format=".length);
+          if (val !== "auto" && val !== "agy" && val !== "claude-code") {
+            console.error(
+              `Invalid --format value "${val ?? ""}". Expected: auto, agy, or claude-code.`,
+            );
+            process.exitCode = 1;
+            return;
+          }
+          formatArg = val;
+        }
       }
 
       try {
-        const decision = await runHookGuard({
+        const { output } = await runHookGuardFormatted({
           ...(transcriptPath ? { transcriptPath } : {}),
           ...(stateFilePath ? { stateFilePath } : {}),
           ...(langArg ? { lang: langArg } : {}),
+          format: formatArg,
         });
-        console.log(JSON.stringify(decision));
+        console.log(JSON.stringify(output));
       } catch {
-        console.log(JSON.stringify({ decision: "allow" }));
+        console.log(
+          JSON.stringify(
+            formatHookGuardDecision(
+              { decision: "allow" },
+              formatArg === "claude-code" ? "claude-code" : "agy",
+            ),
+          ),
+        );
       }
       process.exitCode = 0;
       return;

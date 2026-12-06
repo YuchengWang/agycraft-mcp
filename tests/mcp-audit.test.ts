@@ -149,6 +149,7 @@ describe("mcp-audit analyzer & CLI", () => {
 
     const report = await analyzeMcpAudit({
       cwd: projectDir,
+      homeDir: join(rootDir, "home"),
       geminiDir,
       locale: "en",
     });
@@ -229,6 +230,7 @@ describe("mcp-audit analyzer & CLI", () => {
 
     const reportZh = await runMcpAudit({
       cwd: projectDir,
+      homeDir: join(rootDir, "home"),
       geminiDir,
       lang: "zh",
     });
@@ -290,5 +292,177 @@ describe("mcp-audit analyzer & CLI", () => {
     expect(doctorReport.mcp_audit?.project_enabled).toBe(1);
     expect(doctorReport.mcp_audit?.shadow_duplicates).toEqual(["dup_srv"]);
     expect(doctorReport.checks.map((c) => c.id)).toContain("mcp_shadow_duplicate");
+  });
+
+  it("audits Claude Code, Codex TOML, and Cursor MCPs with platform tags and strict redaction", async () => {
+    const homeDir = join(rootDir, "home");
+    const claudeJsonPath = join(homeDir, ".claude.json");
+    const codexConfigPath = join(homeDir, ".codex", "config.toml");
+    const cursorMcpPath = join(homeDir, ".cursor", "mcp.json");
+    await mkdir(join(homeDir, ".codex"), { recursive: true });
+    await mkdir(join(homeDir, ".cursor"), { recursive: true });
+    await mkdir(join(projectDir, ".cursor"), { recursive: true });
+
+    // Claude Code ~/.claude.json (global + project + disabledMcpjsonServers)
+    await writeFile(
+      claudeJsonPath,
+      JSON.stringify({
+        mcpServers: {
+          claude_global_srv: {
+            command: "/usr/local/bin/secret-claude-cmd",
+            args: ["--token", "CLAUDE_SECRET_TOKEN_111"],
+            env: { CLAUDE_API_KEY: "CLAUDE_ENV_SECRET_222" },
+          },
+        },
+        projects: {
+          [projectDir]: {
+            disabledMcpjsonServers: ["disabled_by_claude_proj"],
+            enabledMcpjsonServers: ["enabled_mcpjson_srv"],
+            mcpServers: {
+              claude_proj_srv: {
+                command: "npx",
+                args: ["proj-mcp", "--key", "CLAUDE_PROJ_SECRET_333"],
+              },
+            },
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    // Project .mcp.json with one server disabled by ~/.claude.json disabledMcpjsonServers
+    await writeFile(
+      join(projectDir, ".mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          disabled_by_claude_proj: { command: "node", args: ["a.js"] },
+          enabled_mcpjson_srv: { command: "node", args: ["b.js"] },
+        },
+      }),
+      "utf8",
+    );
+
+    // Codex ~/.codex/config.toml (quoted & unquoted sections, subtable, secrets)
+    await writeFile(
+      codexConfigPath,
+      [
+        "[model_providers.openai]",
+        'base_url = "https://api.example.com"',
+        "",
+        "[mcp_servers.codex_context7]",
+        'command = "/opt/codex/secret-bin"',
+        'args = ["--api-key", "CODEX_SECRET_ARG_444"]',
+        'bearer_token_env_var = "CODEX_BEARER_SECRET_555"',
+        "enabled = true",
+        "",
+        "[mcp_servers.codex_context7.env]",
+        'SECRET_KEY = "CODEX_ENV_SECRET_666"',
+        "enabled = false",
+        "",
+        '[mcp_servers."codex-disabled-srv"]',
+        'command = "python3"',
+        "disabled = true",
+      ].join("\n"),
+      "utf8",
+    );
+
+    // Cursor global & project mcp.json
+    await writeFile(
+      cursorMcpPath,
+      JSON.stringify({
+        mcpServers: {
+          cursor_global_srv: {
+            command: "node",
+            args: ["/secret/cursor/global.js"],
+            env: { CURSOR_TOKEN: "CURSOR_SECRET_777" },
+          },
+        },
+      }),
+      "utf8",
+    );
+    await writeFile(
+      join(projectDir, ".cursor", "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          cursor_proj_srv: {
+            url: "https://mcp.example.com/sse",
+            headers: { Authorization: "Bearer CURSOR_HEADER_SECRET_888" },
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const report = await runMcpAudit({
+      cwd: projectDir,
+      homeDir,
+      geminiDir,
+      claudeJsonPath,
+      codexConfigPath,
+      cursorMcpPath,
+      lang: "en",
+    });
+
+    // Global: claude_global_srv, codex_context7, codex-disabled-srv, cursor_global_srv
+    expect(report.global.configured_count).toBe(4);
+    expect(report.global.enabled_count).toBe(3);
+
+    const claudeGlobal = report.global.servers.find((s) => s.name === "claude_global_srv")!;
+    expect(claudeGlobal.platform).toBe("claude-code");
+    expect(claudeGlobal.consumption_mechanism).toBe("remote_or_unprobed_schema");
+
+    const codexEnabled = report.global.servers.find((s) => s.name === "codex_context7")!;
+    expect(codexEnabled.platform).toBe("codex");
+    expect(codexEnabled.enabled).toBe(true);
+    expect(codexEnabled.consumption_mechanism).toBe("remote_or_unprobed_schema");
+
+    const codexDisabled = report.global.servers.find((s) => s.name === "codex-disabled-srv")!;
+    expect(codexDisabled.platform).toBe("codex");
+    expect(codexDisabled.enabled).toBe(false);
+
+    const cursorGlobal = report.global.servers.find((s) => s.name === "cursor_global_srv")!;
+    expect(cursorGlobal.platform).toBe("cursor");
+
+    // Project: disabled_by_claude_proj (disabled), enabled_mcpjson_srv (enabled), claude_proj_srv (enabled), cursor_proj_srv (enabled)
+    expect(report.project.configured_count).toBe(4);
+    expect(report.project.enabled_count).toBe(3);
+
+    const disabledProj = report.project.servers.find((s) => s.name === "disabled_by_claude_proj")!;
+    expect(disabledProj.enabled).toBe(false);
+
+    const claudeProj = report.project.servers.find((s) => s.name === "claude_proj_srv")!;
+    expect(claudeProj.platform).toBe("claude-code");
+
+    const cursorProj = report.project.servers.find((s) => s.name === "cursor_proj_srv")!;
+    expect(cursorProj.platform).toBe("cursor");
+    expect(cursorProj.consumption_mechanism).toBe("remote_or_unprobed_schema");
+
+    const formattedEn = formatMcpAuditReport(report, "en");
+    expect(formattedEn).toContain("[claude-code | global |");
+    expect(formattedEn).toContain("[codex | global |");
+    expect(formattedEn).toContain("[cursor | project |");
+
+    const formattedZh = formatMcpAuditReport(report, "zh");
+    expect(formattedZh).toContain("[claude-code | project |");
+    expect(formattedZh).toContain("[codex | global |");
+
+    // Strict privacy redaction: zero secrets, commands, args, or raw tmp paths
+    const serialized = JSON.stringify(report) + formattedEn + formattedZh;
+    for (const secret of [
+      rootDir,
+      "secret-claude-cmd",
+      "CLAUDE_SECRET_TOKEN_111",
+      "CLAUDE_ENV_SECRET_222",
+      "CLAUDE_PROJ_SECRET_333",
+      "/opt/codex/secret-bin",
+      "CODEX_SECRET_ARG_444",
+      "CODEX_BEARER_SECRET_555",
+      "CODEX_ENV_SECRET_666",
+      "/secret/cursor/global.js",
+      "CURSOR_SECRET_777",
+      "CURSOR_HEADER_SECRET_888",
+    ]) {
+      expect(serialized).not.toContain(secret);
+    }
   });
 });

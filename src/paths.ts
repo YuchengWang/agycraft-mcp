@@ -19,7 +19,7 @@ export function getPackageVersion(): string {
   } catch {
     // Fallback to static package version if package.json cannot be read
   }
-  cachedPkgVersion = "0.3.2";
+  cachedPkgVersion = "0.4.0";
   return cachedPkgVersion;
 }
 

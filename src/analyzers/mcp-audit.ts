@@ -1,10 +1,11 @@
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { SupportedLocale } from "../i18n.js";
 import { estimateTokens } from "./rules-hygiene.js";
 
 export type McpScope = "global" | "global_plugin" | "project" | "project_plugin";
+export type McpPlatform = "agy" | "claude-code" | "codex" | "cursor";
 export type McpLoadingMode = "eager" | "lazy" | "unknown";
 export type McpAuditSeverity = "ok" | "warn" | "error" | "info";
 
@@ -21,11 +22,13 @@ export interface McpHeavyTool {
 export interface AuditedMcpServer {
   name: string;
   scope: McpScope;
+  platform: McpPlatform;
   dimension: "global" | "project";
   plugin_name?: string;
   source_label: string;
   enabled: boolean;
   loading_mode: McpLoadingMode;
+  consumption_mechanism: string;
   has_cache: boolean;
   cache_dir_name?: string;
   tool_count: number;
@@ -97,6 +100,9 @@ export interface McpAuditOptions {
   cwd?: string;
   homeDir?: string;
   geminiDir?: string;
+  claudeJsonPath?: string;
+  codexConfigPath?: string;
+  cursorMcpPath?: string;
   locale?: SupportedLocale;
   topN?: number;
 }
@@ -104,6 +110,7 @@ export interface McpAuditOptions {
 interface DiscoveredMcpServer {
   name: string;
   scope: McpScope;
+  platform: McpPlatform;
   dimension: "global" | "project";
   plugin_name?: string;
   source_label: string;
@@ -189,10 +196,15 @@ async function loadEnablementOverrides(geminiDir: string): Promise<Map<string, b
 async function extractServersFromConfig(
   filePath: string,
   scope: McpScope,
+  platform: McpPlatform,
   dimension: "global" | "project",
   sourceLabel: string,
   enablementOverrides: Map<string, boolean>,
   pluginName?: string,
+  claudeProjectOverrides?: {
+    disabledSet: Set<string>;
+    enabledSet: Set<string>;
+  },
 ): Promise<DiscoveredMcpServer[]> {
   const root = await readJsonSafe(filePath);
   if (!root) {
@@ -203,20 +215,53 @@ async function extractServersFromConfig(
     return [];
   }
 
+  return extractServersFromMcpObject(
+    mcpServers as Record<string, unknown>,
+    scope,
+    platform,
+    dimension,
+    sourceLabel,
+    enablementOverrides,
+    pluginName,
+    claudeProjectOverrides,
+  );
+}
+
+function extractServersFromMcpObject(
+  mcpServers: Record<string, unknown>,
+  scope: McpScope,
+  platform: McpPlatform,
+  dimension: "global" | "project",
+  sourceLabel: string,
+  enablementOverrides: Map<string, boolean>,
+  pluginName?: string,
+  claudeProjectOverrides?: {
+    disabledSet: Set<string>;
+    enabledSet: Set<string>;
+  },
+): DiscoveredMcpServer[] {
   const out: DiscoveredMcpServer[] = [];
-  for (const [name, rawEntry] of Object.entries(mcpServers as Record<string, unknown>)) {
+  for (const [name, rawEntry] of Object.entries(mcpServers)) {
     if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
       continue;
     }
     const entry = rawEntry as Record<string, unknown>;
     const entryEnabled = parseEntryEnabled(entry);
     const override = enablementOverrides.get(name);
-    const enabled = override !== undefined ? override : entryEnabled;
+    let enabled = override !== undefined ? override : entryEnabled;
+    if (claudeProjectOverrides) {
+      if (claudeProjectOverrides.disabledSet.has(name)) {
+        enabled = false;
+      } else if (claudeProjectOverrides.enabledSet.has(name)) {
+        enabled = entryEnabled;
+      }
+    }
     const explicitMode = parseLoadingModeHint(entry);
 
     out.push({
       name,
       scope,
+      platform,
       dimension,
       ...(pluginName ? { plugin_name: pluginName } : {}),
       source_label: sourceLabel,
@@ -225,6 +270,164 @@ async function extractServersFromConfig(
     });
   }
   return out;
+}
+
+function parseCodexTomlMcpServers(raw: string): Array<{ name: string; enabled: boolean }> {
+  const servers = new Map<string, boolean>();
+  let currentServer: string | null = null;
+
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) {
+      continue;
+    }
+
+    const headerMatch = /^\[([^\]]+)\]\s*(?:#.*)?$/.exec(line);
+    if (headerMatch) {
+      const section = (headerMatch[1] ?? "").trim();
+      if (section.startsWith("mcp_servers.")) {
+        const rest = section.slice("mcp_servers.".length).trim();
+        let parsedName: string | null = null;
+        if (rest.startsWith('"') && rest.endsWith('"') && rest.length >= 2 && !rest.slice(1, -1).includes('"')) {
+          parsedName = rest.slice(1, -1);
+        } else if (rest.startsWith("'") && rest.endsWith("'") && rest.length >= 2 && !rest.slice(1, -1).includes("'")) {
+          parsedName = rest.slice(1, -1);
+        } else if (rest.length > 0 && !rest.includes(".")) {
+          parsedName = rest;
+        }
+        currentServer = parsedName;
+        if (currentServer && !servers.has(currentServer)) {
+          servers.set(currentServer, true);
+        }
+      } else {
+        currentServer = null;
+      }
+      continue;
+    }
+
+    if (!currentServer) {
+      continue;
+    }
+
+    // Only extract enabled / disabled booleans; never read command, args, env, or secrets
+    const boolMatch = /^(enabled|disabled)\s*=\s*(true|false)\b/.exec(line);
+    if (boolMatch) {
+      const key = boolMatch[1];
+      const val = boolMatch[2] === "true";
+      if (key === "disabled" && val) {
+        servers.set(currentServer, false);
+      } else if (key === "enabled" && !val) {
+        servers.set(currentServer, false);
+      }
+    }
+  }
+
+  return Array.from(servers.entries()).map(([name, enabled]) => ({ name, enabled }));
+}
+
+async function extractCodexMcpServers(filePath: string): Promise<DiscoveredMcpServer[]> {
+  let raw: string;
+  try {
+    raw = await readFile(filePath, "utf8");
+  } catch {
+    return [];
+  }
+  return parseCodexTomlMcpServers(raw).map((srv) => ({
+    name: srv.name,
+    scope: "global" as const,
+    platform: "codex" as const,
+    dimension: "global" as const,
+    source_label: "~/.codex/config.toml",
+    enabled: srv.enabled,
+  }));
+}
+
+async function loadClaudeJsonMcpServers(
+  claudeJsonPath: string,
+  cwd: string,
+  enablementOverrides: Map<string, boolean>,
+): Promise<{
+  globalServers: DiscoveredMcpServer[];
+  projectServers: DiscoveredMcpServer[];
+  disabledMcpjsonSet: Set<string>;
+  enabledMcpjsonSet: Set<string>;
+}> {
+  const disabledMcpjsonSet = new Set<string>();
+  const enabledMcpjsonSet = new Set<string>();
+  const root = await readJsonSafe(claudeJsonPath);
+  if (!root) {
+    return { globalServers: [], projectServers: [], disabledMcpjsonSet, enabledMcpjsonSet };
+  }
+
+  const globalServers =
+    root.mcpServers && typeof root.mcpServers === "object" && !Array.isArray(root.mcpServers)
+      ? extractServersFromMcpObject(
+          root.mcpServers as Record<string, unknown>,
+          "global",
+          "claude-code",
+          "global",
+          "~/.claude.json",
+          enablementOverrides,
+        )
+      : [];
+
+  const projectServers: DiscoveredMcpServer[] = [];
+  const projects = root.projects;
+  if (projects && typeof projects === "object" && !Array.isArray(projects)) {
+    const projectsObj = projects as Record<string, unknown>;
+    const candidateKeys = new Set<string>([resolve(cwd), cwd]);
+    try {
+      candidateKeys.add(await realpath(cwd));
+    } catch {
+      // ignore unresolvable cwd
+    }
+
+    let projectEntry: Record<string, unknown> | null = null;
+    for (const key of candidateKeys) {
+      const val = projectsObj[key];
+      if (val && typeof val === "object" && !Array.isArray(val)) {
+        projectEntry = val as Record<string, unknown>;
+        break;
+      }
+    }
+
+    if (projectEntry) {
+      if (Array.isArray(projectEntry.disabledMcpjsonServers)) {
+        for (const item of projectEntry.disabledMcpjsonServers) {
+          if (typeof item === "string") {
+            disabledMcpjsonSet.add(item);
+          }
+        }
+      }
+      if (Array.isArray(projectEntry.enabledMcpjsonServers)) {
+        for (const item of projectEntry.enabledMcpjsonServers) {
+          if (typeof item === "string") {
+            enabledMcpjsonSet.add(item);
+          }
+        }
+      }
+      if (
+        projectEntry.mcpServers &&
+        typeof projectEntry.mcpServers === "object" &&
+        !Array.isArray(projectEntry.mcpServers)
+      ) {
+        projectServers.push(
+          ...extractServersFromMcpObject(
+            projectEntry.mcpServers as Record<string, unknown>,
+            "project",
+            "claude-code",
+            "project",
+            "~/.claude.json#project",
+            enablementOverrides,
+            undefined,
+            { disabledSet: disabledMcpjsonSet, enabledSet: enabledMcpjsonSet },
+          ),
+        );
+      }
+    }
+  }
+
+  return { globalServers, projectServers, disabledMcpjsonSet, enabledMcpjsonSet };
 }
 
 async function scanCachedSchemas(geminiDir: string): Promise<Map<string, CachedMcpSchema>> {
@@ -365,14 +568,29 @@ function buildAuditedServer(
       loadingMode === "eager" ? onDemandLoadTokens : lazyManifestTokensPerTurn;
   }
 
+  let consumptionMechanism: string;
+  if (hasCache) {
+    consumptionMechanism =
+      loadingMode === "eager"
+        ? "eager_full_schema"
+        : loadingMode === "lazy"
+          ? "lazy_manifest"
+          : "cached_schema";
+  } else {
+    consumptionMechanism =
+      server.platform === "agy" ? "no_local_cache" : "remote_or_unprobed_schema";
+  }
+
   return {
     name: server.name,
     scope: server.scope,
+    platform: server.platform,
     dimension: server.dimension,
     ...(server.plugin_name ? { plugin_name: server.plugin_name } : {}),
     source_label: server.source_label,
     enabled: server.enabled,
     loading_mode: loadingMode,
+    consumption_mechanism: consumptionMechanism,
     has_cache: hasCache,
     ...(cache ? { cache_dir_name: cache.dirName } : {}),
     tool_count: toolCount,
@@ -425,12 +643,15 @@ export async function analyzeMcpAudit(
   const cwd = options?.cwd ?? process.cwd();
   const homeDir = options?.homeDir ?? homedir();
   const geminiDir = options?.geminiDir ?? join(homeDir, ".gemini");
+  const claudeJsonPath = options?.claudeJsonPath ?? join(homeDir, ".claude.json");
+  const codexConfigPath = options?.codexConfigPath ?? join(homeDir, ".codex", "config.toml");
+  const cursorMcpPath = options?.cursorMcpPath ?? join(homeDir, ".cursor", "mcp.json");
   const locale: SupportedLocale = options?.locale ?? "en";
 
   const enablementOverrides = await loadEnablementOverrides(geminiDir);
   const discoveredRaw: DiscoveredMcpServer[] = [];
 
-  // 1. Global configs
+  // 1. Global configs (AGY)
   const globalFiles: Array<{ path: string; label: string }> = [
     {
       path: join(geminiDir, "config", "mcp_config.json"),
@@ -450,6 +671,7 @@ export async function analyzeMcpAudit(
       ...(await extractServersFromConfig(
         gf.path,
         "global",
+        "agy",
         "global",
         gf.label,
         enablementOverrides,
@@ -463,6 +685,7 @@ export async function analyzeMcpAudit(
       ...(await extractServersFromConfig(
         join(geminiDir, "config", "plugins", pluginName, "mcp_config.json"),
         "global_plugin",
+        "agy",
         "global",
         `~/.gemini/config/plugins/${pluginName}/mcp_config.json`,
         enablementOverrides,
@@ -471,13 +694,49 @@ export async function analyzeMcpAudit(
     );
   }
 
-  // 2. Project configs
+  // 1b. Global configs (Claude Code, Codex, Cursor)
+  const claudeData = await loadClaudeJsonMcpServers(claudeJsonPath, cwd, enablementOverrides);
+  discoveredRaw.push(...claudeData.globalServers);
+  discoveredRaw.push(...(await extractCodexMcpServers(codexConfigPath)));
+  discoveredRaw.push(
+    ...(await extractServersFromConfig(
+      cursorMcpPath,
+      "global",
+      "cursor",
+      "global",
+      "~/.cursor/mcp.json",
+      enablementOverrides,
+    )),
+  );
+
+  // 2. Project configs (AGY, Claude Code, Cursor)
+  const claudeProjectOverrides =
+    claudeData.disabledMcpjsonSet.size > 0 || claudeData.enabledMcpjsonSet.size > 0
+      ? {
+          disabledSet: claudeData.disabledMcpjsonSet,
+          enabledSet: claudeData.enabledMcpjsonSet,
+        }
+      : undefined;
   discoveredRaw.push(
     ...(await extractServersFromConfig(
       join(cwd, ".mcp.json"),
       "project",
+      "agy",
       "project",
       "./.mcp.json",
+      enablementOverrides,
+      undefined,
+      claudeProjectOverrides,
+    )),
+  );
+  discoveredRaw.push(...claudeData.projectServers);
+  discoveredRaw.push(
+    ...(await extractServersFromConfig(
+      join(cwd, ".cursor", "mcp.json"),
+      "project",
+      "cursor",
+      "project",
+      "./.cursor/mcp.json",
       enablementOverrides,
     )),
   );
@@ -488,6 +747,7 @@ export async function analyzeMcpAudit(
       ...(await extractServersFromConfig(
         join(cwd, ".agent", "plugins", pluginName, "mcp_config.json"),
         "project_plugin",
+        "agy",
         "project",
         `./.agent/plugins/${pluginName}/mcp_config.json`,
         enablementOverrides,
@@ -496,11 +756,11 @@ export async function analyzeMcpAudit(
     );
   }
 
-  // Deduplicate within the same dimension (global vs project)
+  // Deduplicate within the same dimension & platform
   const seenInDimension = new Set<string>();
   const discovered: DiscoveredMcpServer[] = [];
   for (const srv of discoveredRaw) {
-    const key = `${srv.dimension}:${srv.name}`;
+    const key = `${srv.dimension}:${srv.platform}:${srv.name}`;
     if (seenInDimension.has(key)) {
       continue;
     }
@@ -558,9 +818,13 @@ export async function analyzeMcpAudit(
 
   // 4. Diagnostics
   const globalNames = new Set(globalSummary.servers.map((s) => s.name));
-  const shadowDuplicates = projectSummary.servers
-    .filter((s) => globalNames.has(s.name))
-    .map((s) => s.name);
+  const shadowDuplicates = Array.from(
+    new Set(
+      projectSummary.servers
+        .filter((s) => globalNames.has(s.name))
+        .map((s) => s.name),
+    ),
+  );
 
   const functionalOverlaps = detectFunctionalOverlaps(allActive);
   const heavyServers = allActive.filter(

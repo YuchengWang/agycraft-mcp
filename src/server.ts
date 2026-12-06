@@ -11,7 +11,9 @@ import {
 } from "./collectors/agy-hook.js";
 import { detectAuthContext } from "./collectors/auth-detector.js";
 import { ChannelRegistry } from "./collectors/channel-registry.js";
+import { readClaudeCodeRecords } from "./collectors/claude-code.js";
 import { collectCliLogSignals } from "./collectors/cli-log.js";
+import { readCodexRecords } from "./collectors/codex.js";
 import { readGeminiOtelRecords } from "./collectors/gemini-otel.js";
 import {
   analyzeTranscriptStructure,
@@ -42,6 +44,8 @@ export interface ServerDependencies {
   brainDir?: string;
   historyPath?: string | null;
   cliLogDir?: string | null;
+  claudeDir?: string | null;
+  codexDir?: string | null;
   saltPath?: string;
   rollupsDir?: string;
   readonly?: boolean;
@@ -112,10 +116,37 @@ async function loadCombinedLocalRecords(
   return [...agyRecords, ...otelRecords];
 }
 
+function resolveMultiplatformCollectorDir(
+  explicit: string | null | undefined,
+  envKey: string,
+  deps: ServerDependencies,
+): string | null | undefined {
+  if (explicit !== undefined) {
+    return explicit;
+  }
+  const envVal = process.env[envKey]?.trim();
+  if (envVal) {
+    const lower = envVal.toLowerCase();
+    if (lower === "none" || lower === "off" || lower === "false") {
+      return null;
+    }
+    return envVal;
+  }
+  if (
+    process.env.AGYCRAFT_CONFIG_DIR?.trim() ||
+    deps.usageLogPath !== undefined ||
+    deps.geminiOtelPath !== undefined ||
+    deps.brainDir !== undefined
+  ) {
+    return null;
+  }
+  return undefined;
+}
+
 async function loadMergedUsageRecords(
   deps: ServerDependencies,
   options: {
-    product: "agy" | "gemini-cli" | "all";
+    product: "agy" | "gemini-cli" | "claude-code" | "codex" | "all";
     activeAuthMode: AuthMode;
     hasMixedAuth?: boolean;
     sinceMs?: number;
@@ -123,9 +154,28 @@ async function loadMergedUsageRecords(
   },
 ): Promise<{ records: UsageRecord[]; dataModeOverride?: "transcript_token_logs" }> {
   const salt = await resolveSaltForServer(deps);
-  const [agyHookRecords, otelRecords] = await Promise.all([
+  const effectiveClaudeDir = resolveMultiplatformCollectorDir(
+    deps.claudeDir,
+    "AGYCRAFT_CLAUDE_DIR",
+    deps,
+  );
+  const effectiveCodexDir = resolveMultiplatformCollectorDir(
+    deps.codexDir,
+    "AGYCRAFT_CODEX_DIR",
+    deps,
+  );
+  const needClaude = options.product === "all" || options.product === "claude-code";
+  const needCodex = options.product === "all" || options.product === "codex";
+
+  const [agyHookRecords, otelRecords, claudeRecords, codexRecords] = await Promise.all([
     readUsageRecords({ logPath: deps.usageLogPath, sinceMs: options.sinceMs, salt }),
     readGeminiOtelRecords({ otelPath: deps.geminiOtelPath, sinceMs: options.sinceMs, salt }),
+    needClaude && effectiveClaudeDir !== null
+      ? readClaudeCodeRecords({ claudeDir: effectiveClaudeDir, sinceMs: options.sinceMs, salt })
+      : Promise.resolve([]),
+    needCodex && effectiveCodexDir !== null
+      ? readCodexRecords({ codexDir: effectiveCodexDir, sinceMs: options.sinceMs, salt })
+      : Promise.resolve([]),
   ]);
 
   const agyOnlyHooks = agyHookRecords.filter((r) => r.product === "agy");
@@ -135,7 +185,13 @@ async function loadMergedUsageRecords(
   );
 
   if (options.product === "gemini-cli") {
-    return { records: [...otelRecords, ...nonAgyHooks] };
+    return { records: [...otelRecords, ...nonAgyHooks.filter((r) => r.product === "gemini-cli")] };
+  }
+  if (options.product === "claude-code") {
+    return { records: [...claudeRecords, ...nonAgyHooks.filter((r) => r.product === "claude-code")] };
+  }
+  if (options.product === "codex") {
+    return { records: [...codexRecords, ...nonAgyHooks.filter((r) => r.product === "codex")] };
   }
 
   const effectiveCliLogDir =
@@ -190,7 +246,7 @@ async function loadMergedUsageRecords(
   }
 
   return {
-    records: [...agySide, ...nonAgyHooks, ...otelRecords],
+    records: [...agySide, ...nonAgyHooks, ...otelRecords, ...claudeRecords, ...codexRecords],
     ...(usedTranscriptOnly ? { dataModeOverride: "transcript_token_logs" } : {}),
   };
 }
@@ -252,7 +308,7 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
         .max(90)
         .default(31)
         .describe("Maximum number of time-series buckets to return (1..90, default: 31)."),
-      product: z.enum(["agy", "gemini-cli", "all"]).default("all"),
+      product: z.enum(["agy", "gemini-cli", "claude-code", "codex", "all"]).default("all"),
       scope: z.enum(["global", "project"]).default("global"),
       workspace_dir: z
         .string()
@@ -290,6 +346,8 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
           geminiOtelPath: deps.geminiOtelPath,
           brainDir: deps.brainDir,
           historyPath: deps.historyPath,
+          claudeDir: deps.claudeDir,
+          codexDir: deps.codexDir,
           saltPath: deps.saltPath,
           salt,
           models: modelsSnap.data.models,
@@ -535,6 +593,8 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
         brainDir: deps.brainDir,
         historyPath: deps.historyPath,
         cliLogDir: deps.cliLogDir,
+        claudeDir: deps.claudeDir,
+        codexDir: deps.codexDir,
         hasMixedAuth: authContext.has_mixed_auth,
         saltPath: deps.saltPath,
         salt,

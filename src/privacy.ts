@@ -13,8 +13,8 @@ export type { RequestedModelTier, SessionKind };
 export interface UsageRecord {
   v: 1;
   ts: string;
-  provider: "google" | "antigravity" | "other";
-  product: "agy" | "gemini-cli" | "api" | "web";
+  provider: "google" | "antigravity" | "anthropic" | "openai" | "other";
+  product: "agy" | "gemini-cli" | "claude-code" | "codex" | "api" | "web";
   session_hash: string;
   model: string;
   input_tokens: number;
@@ -58,8 +58,8 @@ export const USAGE_RECORD_WHITELIST_KEYS = [
   "requested_model_tier",
 ] as const;
 
-const ALLOWED_PROVIDERS = new Set(["google", "antigravity", "other"]);
-const ALLOWED_PRODUCTS = new Set(["agy", "gemini-cli", "api", "web"]);
+const ALLOWED_PROVIDERS = new Set(["google", "antigravity", "anthropic", "openai", "other"]);
+const ALLOWED_PRODUCTS = new Set(["agy", "gemini-cli", "claude-code", "codex", "api", "web"]);
 const ALLOWED_AUTH_MODES = new Set<AuthMode>([
   "google_oauth",
   "gcp_adc",

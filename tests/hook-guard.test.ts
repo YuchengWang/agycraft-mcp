@@ -3,7 +3,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { evaluateSessionLifecycle } from "../src/analyzers/session-lifecycle.js";
-import { parsePreToolUsePayload, runHookGuard } from "../src/cli/hook-guard.js";
+import {
+  detectHookGuardFormat,
+  formatHookGuardDecision,
+  parsePreToolUsePayload,
+  runHookGuard,
+  runHookGuardFormatted,
+} from "../src/cli/hook-guard.js";
+import { main as cliMain } from "../src/index.js";
 import { buildSetupInstructions } from "../src/cli/setup.js";
 
 describe("hook-guard PreToolUse circuit breaker", () => {
@@ -366,5 +373,285 @@ describe("hook-guard PreToolUse circuit breaker", () => {
     const setupText = buildSetupInstructions();
     expect(setupText).toContain("PreToolUse");
     expect(setupText).toContain("hook-guard");
+    expect(setupText).toContain("~/.claude/settings.json");
+    expect(setupText).toContain("hook-guard --format claude-code --lang auto");
+    expect(setupText).toContain("claude mcp add agycraft");
+    expect(setupText).toContain("~/.codex/config.toml");
+    expect(setupText).toContain("[mcp_servers.agycraft]");
+  });
+
+  it("auto-detects claude-code format and outputs hookSpecificOutput contract", async () => {
+    expect(
+      detectHookGuardFormat(
+        JSON.stringify({
+          hook_event_name: "PreToolUse",
+          tool_name: "Bash",
+          tool_input: { command: "ls" },
+        }),
+        "auto",
+      ),
+    ).toBe("claude-code");
+
+    expect(
+      detectHookGuardFormat(
+        JSON.stringify({
+          tool_name: "Read",
+          tool_input: { file_path: "a.ts" },
+        }),
+        "auto",
+      ),
+    ).toBe("claude-code");
+
+    expect(
+      detectHookGuardFormat(
+        JSON.stringify({
+          toolCall: { name: "read_file", args: { Path: "a.ts" } },
+        }),
+        "auto",
+      ),
+    ).toBe("agy");
+
+    // Auto-detected claude-code allow
+    const allowRes = await runHookGuardFormatted({
+      stateFilePath,
+      brainDir: null,
+      nowMs,
+      lang: "en",
+      format: "auto",
+      stdinText: JSON.stringify({
+        hook_event_name: "PreToolUse",
+        session_id: "cc-1",
+        tool_name: "Read",
+        tool_input: { file_path: "src/index.ts" },
+      }),
+    });
+    expect(allowRes.format).toBe("claude-code");
+    expect(allowRes.output).toEqual({
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "allow",
+      },
+    });
+
+    // Explicit --format claude-code ask (Bash sleep 30)
+    const askRes = await runHookGuardFormatted({
+      stateFilePath,
+      brainDir: null,
+      nowMs: nowMs + 1000,
+      lang: "en",
+      format: "claude-code",
+      stdinText: JSON.stringify({
+        hook_event_name: "PreToolUse",
+        session_id: "cc-1",
+        tool_name: "Bash",
+        tool_input: { command: "sleep 30" },
+      }),
+    });
+    expect(askRes.format).toBe("claude-code");
+    expect(askRes.output).toMatchObject({
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "ask",
+      },
+    });
+    if ("hookSpecificOutput" in askRes.output) {
+      expect(askRes.output.hookSpecificOutput.permissionDecisionReason).toContain(
+        "SHELL_SLEEP_GUARD",
+      );
+    }
+
+    // Fail-Open in explicit claude-code format on malformed JSON
+    const failOpenRes = await runHookGuardFormatted({
+      stateFilePath,
+      brainDir: null,
+      nowMs: nowMs + 2000,
+      format: "claude-code",
+      stdinText: "{malformed json",
+    });
+    expect(failOpenRes.format).toBe("claude-code");
+    expect(failOpenRes.output).toEqual({
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "allow",
+      },
+    });
+
+    // Explicit agy format preserves {"decision":"allow"} even on claude-code payload
+    expect(
+      formatHookGuardDecision({ decision: "allow" }, "agy"),
+    ).toEqual({ decision: "allow" });
+  });
+
+  it("detects >=3 consecutive tool errors and >=200K/400K tokens in Claude Code JSONL transcripts", async () => {
+    const ccErrorsPath = join(tempDir, "cc_errors.jsonl");
+    await writeFile(
+      ccErrorsPath,
+      [
+        JSON.stringify({
+          type: "user",
+          message: { role: "user", content: "fix the build" },
+        }),
+        JSON.stringify({
+          type: "user",
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "t1", is_error: true }],
+          },
+        }),
+        JSON.stringify({
+          type: "user",
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "t2", is_error: true }],
+          },
+        }),
+        JSON.stringify({
+          type: "user",
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "t3", is_error: true }],
+          },
+        }),
+      ].join("\n"),
+      "utf8",
+    );
+
+    const errRes = await runHookGuardFormatted({
+      stateFilePath,
+      transcriptPath: ccErrorsPath,
+      nowMs,
+      lang: "en",
+      format: "claude-code",
+      stdinText: JSON.stringify({
+        hook_event_name: "PreToolUse",
+        tool_name: "Bash",
+        tool_input: { command: "pnpm test" },
+      }),
+    });
+    expect(errRes.decision.decision).toBe("force_ask");
+    if ("hookSpecificOutput" in errRes.output) {
+      expect(errRes.output.hookSpecificOutput.permissionDecision).toBe("ask");
+      expect(errRes.output.hookSpecificOutput.permissionDecisionReason).toContain(
+        "CONSECUTIVE_TOOL_ERRORS",
+      );
+    }
+
+    // Subagent (isSidechain: true) >=200K tokens -> ask
+    const ccSubPath = join(tempDir, "cc_subagent.jsonl");
+    await writeFile(
+      ccSubPath,
+      JSON.stringify({
+        type: "assistant",
+        isSidechain: true,
+        message: {
+          model: "claude-sonnet-4-5",
+          usage: {
+            input_tokens: 50_000,
+            cache_read_input_tokens: 160_000,
+            output_tokens: 500,
+          },
+        },
+      }),
+      "utf8",
+    );
+    const subRes = await runHookGuardFormatted({
+      stateFilePath,
+      transcriptPath: ccSubPath,
+      nowMs: nowMs + 1000,
+      lang: "en",
+      format: "claude-code",
+      stdinText: JSON.stringify({
+        hook_event_name: "PreToolUse",
+        tool_name: "Read",
+        tool_input: { file_path: "a.ts" },
+      }),
+    });
+    expect(subRes.decision.decision).toBe("force_ask");
+    if ("hookSpecificOutput" in subRes.output) {
+      expect(subRes.output.hookSpecificOutput.permissionDecision).toBe("ask");
+      expect(subRes.output.hookSpecificOutput.permissionDecisionReason).toContain(
+        "COMPACT_NOW",
+      );
+    }
+
+    // Main session (!isSidechain) at 250K -> allow; at 405K -> ask
+    const ccMainOkPath = join(tempDir, "cc_main_ok.jsonl");
+    await writeFile(
+      ccMainOkPath,
+      JSON.stringify({
+        type: "assistant",
+        isSidechain: false,
+        message: {
+          usage: { input_tokens: 250_000, cache_read_input_tokens: 0 },
+        },
+      }),
+      "utf8",
+    );
+    const mainOkRes = await runHookGuardFormatted({
+      stateFilePath,
+      transcriptPath: ccMainOkPath,
+      nowMs: nowMs + 2000,
+      lang: "en",
+      format: "claude-code",
+      stdinText: JSON.stringify({
+        hook_event_name: "PreToolUse",
+        tool_name: "Read",
+        tool_input: { file_path: "b.ts" },
+      }),
+    });
+    expect(mainOkRes.output).toEqual({
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "allow",
+      },
+    });
+
+    const ccMainCritPath = join(tempDir, "cc_main_crit.jsonl");
+    await writeFile(
+      ccMainCritPath,
+      JSON.stringify({
+        type: "assistant",
+        isSidechain: false,
+        message: {
+          usage: {
+            input_tokens: 100_000,
+            cache_creation_input_tokens: 5_000,
+            cache_read_input_tokens: 300_000,
+          },
+        },
+      }),
+      "utf8",
+    );
+    const mainCritRes = await runHookGuardFormatted({
+      stateFilePath,
+      transcriptPath: ccMainCritPath,
+      nowMs: nowMs + 3000,
+      lang: "en",
+      format: "claude-code",
+      stdinText: JSON.stringify({
+        hook_event_name: "PreToolUse",
+        tool_name: "Read",
+        tool_input: { file_path: "c.ts" },
+      }),
+    });
+    expect(mainCritRes.decision.decision).toBe("force_ask");
+    if ("hookSpecificOutput" in mainCritRes.output) {
+      expect(mainCritRes.output.hookSpecificOutput.permissionDecision).toBe("ask");
+      expect(mainCritRes.output.hookSpecificOutput.permissionDecisionReason).toContain(
+        "COMPACT_NOW",
+      );
+    }
+
+    // Invalid --format flag sets exitCode = 1
+    const origErr = console.error;
+    console.error = () => {};
+    try {
+      process.exitCode = 0;
+      await cliMain(["hook-guard", "--format", "invalid"]);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = 0;
+      console.error = origErr;
+    }
   });
 });

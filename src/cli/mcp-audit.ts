@@ -9,6 +9,9 @@ export interface RunMcpAuditOptions {
   cwd?: string;
   homeDir?: string;
   geminiDir?: string;
+  claudeJsonPath?: string;
+  codexConfigPath?: string;
+  cursorMcpPath?: string;
   lang?: string;
   topN?: number;
 }
@@ -21,6 +24,9 @@ export async function runMcpAudit(
     ...(options?.cwd ? { cwd: options.cwd } : {}),
     ...(options?.homeDir ? { homeDir: options.homeDir } : {}),
     ...(options?.geminiDir ? { geminiDir: options.geminiDir } : {}),
+    ...(options?.claudeJsonPath ? { claudeJsonPath: options.claudeJsonPath } : {}),
+    ...(options?.codexConfigPath ? { codexConfigPath: options.codexConfigPath } : {}),
+    ...(options?.cursorMcpPath ? { cursorMcpPath: options.cursorMcpPath } : {}),
     ...(options?.topN !== undefined ? { topN: options.topN } : {}),
     locale,
   });
@@ -35,7 +41,7 @@ function formatServerLines(srv: AuditedMcpServer, locale: SupportedLocale): stri
   const scopeTag = srv.plugin_name ? `${srv.scope}:${srv.plugin_name}` : srv.scope;
   const cacheTag = srv.has_cache ? "" : locale === "zh" ? " [无本地缓存]" : " [no-cache]";
   const lines = [
-    `  - ${srv.name} [${scopeTag} | ${statusTag}]${cacheTag}: ${srv.tool_count} tools | per-turn ~${srv.effective_per_turn_tokens.toLocaleString()} tok | full-schema ~${srv.full_schema_tokens.toLocaleString()} tok | instructions ~${srv.instructions_tokens.toLocaleString()} tok`,
+    `  - ${srv.name} [${srv.platform} | ${scopeTag} | ${statusTag}]${cacheTag}: ${srv.tool_count} tools | per-turn ~${srv.effective_per_turn_tokens.toLocaleString()} tok | full-schema ~${srv.full_schema_tokens.toLocaleString()} tok | instructions ~${srv.instructions_tokens.toLocaleString()} tok`,
   ];
   if (srv.top_heavy_tools.length > 0) {
     const topTools = srv.top_heavy_tools

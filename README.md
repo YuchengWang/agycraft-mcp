@@ -3,18 +3,50 @@
 [![npm version](https://img.shields.io/npm/v/agycraft-mcp)](https://www.npmjs.com/package/agycraft-mcp) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)<br>
 [![Agycraft MCP on mcprush](https://mcprush.com/badge/agycraft-mcp/score.svg)](https://mcprush.com/to/agycraft-mcp?ref=badge) [![Glama](https://img.shields.io/badge/Glama-MCP_Directory-6366f1)](https://glama.ai/mcp/servers/YuchengWang/agycraft-mcp) [![LobeHub MCP](https://lobehub.com/badge/mcp/yuchengwang-agycraft-mcp)](https://lobehub.com/mcp/yuchengwang-agycraft-mcp)
 
-Privacy-first local MCP server & offline CLI doctor for **Antigravity (AGY)** and **Gemini CLI** — part of the [ModelCraft](https://modelcraft.dev) open-source ecosystem. Available on [npm](https://www.npmjs.com/package/agycraft-mcp), [GitHub](https://github.com/YuchengWang/agycraft-mcp), Official MCP Registry (`io.github.YuchengWang/agycraft-mcp`), [Glama](https://glama.ai/mcp/servers/YuchengWang/agycraft-mcp), [LobeHub](https://lobehub.com/mcp/yuchengwang-agycraft-mcp), and [MCPRush](https://mcprush.com/yuchengwang/agycraft-mcp).
+Privacy-first local MCP server, runtime circuit breaker & offline CLI doctor for AI coding agents — part of the [ModelCraft](https://modelcraft.dev) open-source ecosystem. Available on [npm](https://www.npmjs.com/package/agycraft-mcp), [GitHub](https://github.com/YuchengWang/agycraft-mcp), Official MCP Registry (`io.github.YuchengWang/agycraft-mcp`), [Glama](https://glama.ai/mcp/servers/YuchengWang/agycraft-mcp), [LobeHub](https://lobehub.com/mcp/yuchengwang-agycraft-mcp), and [MCPRush](https://mcprush.com/yuchengwang/agycraft-mcp).
 
 > **Independent community project. Not affiliated with or endorsed by Google.**
->
-> **Note on Gemini CLI Support**: Google sunset personal/consumer-tier access for Gemini CLI on June 18, 2026. `agycraft-mcp` continues to maintain full Gemini CLI support (`settings.json` diagnostics, `--scope project` registration, and `OTel` telemetry) for **Gemini Code Assist Standard/Enterprise** and **paid Gemini API key** workflows. Individual developers are recommended to use **Antigravity (`agy`)**.
 
 ## Why agycraft-mcp?
 
-- **Preflight & Hygiene (`doctor`, `preflight`)**: Catch broken `mcp_config.json`/`settings.json`, stripped secret env vars, proxy SSL issues, missing `.geminiignore`, and bloated global rules *before* your session stalls — plus a live cloud status gate.
-- **Token, Rollup & Subagent Audit (`analyze_token_usage`)**: Track `5h`–`all` consumption across `summary`/`hourly`/`daily`/`weekly`/`monthly` rollups, `parent` vs subagent/Sonar cost attribution (`by_session_kind`), KV cache misses, and shadow USD cost estimates.
+- **Preflight, Rules & MCP Hygiene (`doctor`, `mcp-audit`, `preflight`)**: Catch broken configs, bloated global/project rules (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/*.mdc`, `SKILL.md` frontmatter), and heavy MCP schemas across **AGY, Claude Code, Codex, and Cursor** *before* your session stalls — without proxying or spawning any MCP server.
+- **In-Flight `PreToolUse` Circuit Breaker (`hook-guard`)**: Real-time Fail-Open watchdog for **AGY** and **Claude Code** (`--format auto|agy|claude-code`) that breaks consecutive polling loops (`>=3`), `sleep`/missing-timeout shell calls, consecutive tail tool errors, and `>=200K` subagent / `>=400K` main-session token spikes.
+- **Multi-Platform Token, Rollup & Subagent Audit (`analyze_token_usage`)**: Track `5h`–`all` consumption across **AGY, Claude Code, Codex CLI, and Gemini CLI** (`product: "all"`), with `parent` vs subagent attribution (`by_session_kind`), KV cache audit, and shadow USD cost estimates.
 - **Quota-Saving Prescriptions (`get_saving_recommendations`)**: Detect long-session snowballs, runaway polling loops, heavy-model mismatches, and missing `.geminiignore` exclusions — returning `behavior_summary` and `executive_summary` in one call.
 - **Error Attribution & Model Guidance (`diagnose_error`, `lookup_model_guide`, `get_ecosystem_status`)**: Diagnose 429/403/503/MCP/SSL and 4 GCP/Vertex AI fault rules with copyable fix commands, deprecation alerts, and mixed-auth quota countdowns.
+
+## Supported Platforms & Capabilities
+
+- **Cross-OS Portable (`Linux` / `macOS` / `Windows`)**: Built in pure TypeScript/JavaScript for Node.js `>=20` (zero native C++ dependencies) using `os.homedir()` + `path.join()` across `~/.gemini`, `~/.claude`, `~/.codex`, and `~/.cursor` (or `%USERPROFILE%\...` on Windows). *(CI and host E2E are verified on Linux; Windows/macOS pathing is portable by design.)*
+- **Legend**: ✅ Verified on real host data & tests · ⚠️ Implemented & unit-tested (awaiting host fixture) · — Not supported (PRs welcome)
+
+### By Platform
+
+| Platform | Token Telemetry (`analyze_token_usage`) | Rules & Skills Audit (`doctor`) | Static MCP Audit (`mcp-audit`) | `PreToolUse` Guard (`hook-guard`) | Local Data Sources Inspected (Read-Only) |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Antigravity (AGY)** | ✅ | ✅ | ✅ | ✅ | `~/.gemini/antigravity-cli/brain/`, `mcp/`, `config/plugins/`, `.agent/` |
+| **Claude Code** | ✅ | ✅ | ✅ | ✅ (`--format claude-code`) | `~/.claude/projects/**/*.jsonl`, `~/.claude.json`, `.mcp.json`, `CLAUDE.md`, `.claude/` |
+| **Codex CLI** | ✅ | ✅ | ✅ | — | `~/.codex/sessions/**/*.jsonl`, `~/.codex/config.toml`, `AGENTS.md`, `~/.codex/skills/` |
+| **Gemini CLI** | ✅ (`OTel`) | ✅ | ✅ (`settings.json`) | — | `~/.gemini/settings.json`, `GEMINI.md`, OTel telemetry |
+| **Cursor / Windsurf** | — *(SQLite `state.vscdb` not parsed)* | ⚠️ | ✅ | — | `~/.cursor/mcp.json`, `.cursor/mcp.json`, `.cursor/rules/*.mdc`, `.cursorrules`, `.windsurfrules` |
+
+> **Note on Gemini CLI Support**: Google sunset personal/consumer-tier access for Gemini CLI on June 18, 2026. `agycraft-mcp` continues to maintain full Gemini CLI support (`settings.json` diagnostics, `--scope project` registration, and `OTel` telemetry) for **Gemini Code Assist Standard/Enterprise** and **paid Gemini API key** workflows. Individual developers are recommended to use **Antigravity (`agy`)**.
+
+### By Tool / Subcommand
+
+| Tool / Subcommand | Type | Supported Platforms | Key Capabilities |
+| :--- | :--- | :--- | :--- |
+| **`analyze_token_usage`** | MCP Tool | AGY, Claude Code, Codex, Gemini CLI | `5h`–`all` rollups, KV cache audit, `parent` vs subagent split (`by_session_kind`), shadow USD cost |
+| **`get_saving_recommendations`** | MCP Tool | AGY, Claude Code, Codex | Snowball & polling loop detection, compaction advice, `.geminiignore` check |
+| **`diagnose_error`** | MCP Tool | AGY, Gemini CLI, Vertex AI | 429/403/503/MCP/SSL & GCP fault rules with copyable fix commands |
+| **`lookup_model_guide`** | MCP Tool | AGY, Gemini, Claude, OpenAI/Codex | Model selection, orchestrator pairings, deprecation alerts |
+| **`get_ecosystem_status`** | MCP Tool | AGY, Gemini CLI | Live upstream status, mixed-auth context, reset countdowns |
+| **`doctor`** | CLI | AGY, Claude Code, Codex, Gemini CLI, Cursor | Config/channel isolation + `rules_and_skills_audit` + `mcp_audit` summary + `--cost` |
+| **`mcp-audit`** | CLI | AGY, Claude Code, Codex, Cursor | Global vs Project MCP token breakdown (lazy manifest vs full schema), duplicates, stale caches |
+| **`hook-guard`** | CLI | AGY, Claude Code | Fail-Open `PreToolUse` circuit breaker (polling loops, `sleep`/async guards, tail errors, `>=200K` subagent gate) |
+| **`preflight`** | CLI | AGY, Gemini CLI | Live cloud `status.json` gate (exits `1` on outage/degradation) |
+
+> **Contributions Welcome**: Verified PRs (with unit tests & real-host / sandbox verification logs) adding collectors or hook adapters for **Cursor, Windsurf, Cline**, or other MCP clients are very welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Privacy & Compliance Architecture (100% Auditable)
 
@@ -38,10 +70,12 @@ For full installation options, Gemini CLI / JSON config (`mcp_config.json` / `se
 | Command | Description |
 | :--- | :--- |
 | `agycraft-mcp` | Start Stdio MCP Server (default) |
-| `agycraft-mcp doctor [--auth-mode <channel>] [--json]` | Run offline preflight, channel isolation, & context hygiene checks |
+| `agycraft-mcp doctor [--auth-mode <channel>] [--json]` | Run offline preflight, channel isolation, rules/skills hygiene (`rules_and_skills_audit`), & MCP summary checks |
+| `agycraft-mcp mcp-audit [--cwd <path>] [--lang en\|zh\|auto] [--json]` | Static Global vs Project MCP audit (token breakdown, heavy schemas, shadow duplicates, stale caches) across AGY, Claude Code, Codex, & Cursor |
+| `agycraft-mcp hook-guard [--format auto\|agy\|claude-code] [--lang en\|zh\|auto]` | `PreToolUse` Fail-Open circuit breaker (polling loops, `sleep`/async guards, tail errors, subagent `>=200K` gate) |
 | `agycraft-mcp doctor --cost [--window 5h\|24h\|7d\|30d\|all] [--json]` | Inspect readonly cost breakdown by Canonical Model × Auth Mode (`Shadow Cost` vs `Estimated GCP / API Spend`) |
 | `agycraft-mcp preflight [--json]` | Live cloud status guard against `status.json`; exits `1` on degraded/incident/429/503/timeout |
-| `agycraft-mcp setup` | Print opt-in AGY Hook, Gemini CLI OTel (`logPrompts: false`), & sandbox snippets |
+| `agycraft-mcp setup` | Print opt-in AGY / Claude Code `PreToolUse` Hook, Codex MCP, Gemini CLI OTel (`logPrompts: false`), & sandbox snippets |
 | `agycraft-mcp record` | Append whitelisted numeric hook payload from stdin to local JSONL |
 | `agycraft-mcp clear-local-data` | Delete `~/.config/agycraft/usage.jsonl`, `.salt`, `cache/`, and `rollups/` |
 

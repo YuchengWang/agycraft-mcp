@@ -35,6 +35,14 @@ export function buildSetupInstructions(): string {
       2,
     ),
     "",
+    "   Option C — Claude Code (`claude mcp add`) & Codex CLI (`~/.codex/config.toml`):",
+    "     claude mcp add agycraft -- npx -y agycraft-mcp@latest",
+    "",
+    "     # ~/.codex/config.toml",
+    "     [mcp_servers.agycraft]",
+    "     command = \"npx\"",
+    "     args = [\"-y\", \"agycraft-mcp@latest\"]",
+    "",
     "2. (Optional) Enable Privacy-Safe Gemini CLI OpenTelemetry outfile (exact token & model metrics)",
     "   Add to ~/.gemini/settings.json (logPrompts MUST remain false):",
     "",
@@ -107,6 +115,30 @@ export function buildSetupInstructions(): string {
     "   Note: AGY PostInvocation hooks may only capture invocation timestamps/counts",
     "   if token/model fields aren't emitted, whereas Gemini CLI OTel (step 2)",
     "   provides exact token/model metrics.",
+    "",
+    "   Claude Code PreToolUse Guard (~/.claude/settings.json):",
+    "",
+    JSON.stringify(
+      {
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: ".*",
+              hooks: [
+                {
+                  type: "command",
+                  command:
+                    "npx -y agycraft-mcp@latest hook-guard --format claude-code --lang auto",
+                  timeout: 3000,
+                },
+              ],
+            },
+          ],
+        },
+      },
+      null,
+      2,
+    ),
     "",
     "4. (Optional) Project-Scoped Sandbox Isolation (zero global ~/.config/agycraft writes):",
     "   Set AGYCRAFT_CONFIG_DIR to isolate usage.jsonl, .salt, and cache/ inside your repo/sandbox:",

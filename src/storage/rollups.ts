@@ -10,7 +10,7 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   estimateTokenCosts,
   findModelEntry,
@@ -19,6 +19,14 @@ import {
   WINDOW_MS,
   type UsageWindow,
 } from "../analyzers/token-window.js";
+import {
+  listClaudeCodeFiles,
+  parseClaudeCodeLines,
+} from "../collectors/claude-code.js";
+import {
+  listCodexFiles,
+  parseCodexLines,
+} from "../collectors/codex.js";
 import {
   collectCliLogSignals,
   resolveAuthModeFromCliLogs,
@@ -124,6 +132,8 @@ export interface QueryRollupsOptions {
   geminiOtelPath?: string;
   brainDir?: string | null;
   historyPath?: string | null;
+  claudeDir?: string | null;
+  codexDir?: string | null;
   saltPath?: string;
   salt?: string;
   models?: ModelEntry[];
@@ -131,7 +141,7 @@ export interface QueryRollupsOptions {
   pkgVersion?: string;
   window: UsageWindow;
   granularity: TimeSeriesGranularity;
-  product?: "agy" | "gemini-cli" | "all";
+  product?: "agy" | "gemini-cli" | "claude-code" | "codex" | "all";
   scope?: "global" | "project";
   projectHash?: string;
   authMode?: AuthMode | "all";
@@ -208,6 +218,28 @@ export function isReadonlyEnv(explicit?: boolean): boolean {
   }
   const envVal = process.env.AGYCRAFT_READONLY?.trim().toLowerCase();
   return envVal === "1" || envVal === "true";
+}
+
+function resolveMultiplatformDir(
+  explicit: string | null | undefined,
+  envKey: string,
+  hasSandboxOverrides: boolean,
+): string | null | undefined {
+  if (explicit !== undefined) {
+    return explicit;
+  }
+  const envVal = process.env[envKey]?.trim();
+  if (envVal) {
+    const lower = envVal.toLowerCase();
+    if (lower === "none" || lower === "off" || lower === "false") {
+      return null;
+    }
+    return envVal;
+  }
+  if (process.env.AGYCRAFT_CONFIG_DIR?.trim() || hasSandboxOverrides) {
+    return null;
+  }
+  return undefined;
 }
 
 function emptyCounters(): RollupCounters {
@@ -1236,6 +1268,105 @@ export async function queryRollups(
             byte_offset: inc.newOffset,
             ...(maxStepIndex >= 0 ? { last_step_index: maxStepIndex } : {}),
             ...(lastSeenModel ? { last_model: lastSeenModel } : {}),
+            updated_at: new Date(nowMs).toISOString(),
+          };
+          anyNewData = true;
+        }
+      }
+
+      const hasSandboxOverrides =
+        options.usageLogPath !== undefined ||
+        options.geminiOtelPath !== undefined ||
+        options.brainDir !== undefined;
+
+      // 4. Incremental Claude Code (~/.claude/projects/**/*.jsonl)
+      const effectiveClaudeDir = resolveMultiplatformDir(
+        options.claudeDir,
+        "AGYCRAFT_CLAUDE_DIR",
+        hasSandboxOverrides,
+      );
+      if (effectiveClaudeDir !== null) {
+        const claudeFiles = await listClaudeCodeFiles(effectiveClaudeDir);
+        for (const filePath of claudeFiles) {
+          const wmKey = `claude_code:${createHash("sha256").update(filePath).digest("hex").slice(0, 12)}`;
+          const prevWm = useDiskRollups ? watermarks.sources[wmKey] : undefined;
+          const inc = await readFileIncrementalLines(filePath, prevWm);
+          if (!inc || inc.lines.length === 0) {
+            continue;
+          }
+          if (
+            !canWrite &&
+            useDiskRollups &&
+            hasExistingDiskRollups &&
+            (!prevWm || inc.resetRequired)
+          ) {
+            return {
+              fallbackToCleanMemory: true,
+              watermarks,
+              hourlyCache,
+              dirtyHourlyMonths,
+              anyNewData,
+            };
+          }
+          const fallbackSessionId = basename(filePath, ".jsonl") || "claude-code-session";
+          const parsedRecords = parseClaudeCodeLines(inc.lines, {
+            salt,
+            fallbackSessionId,
+          });
+          if (parsedRecords.length > 0) {
+            await ingestRecords(parsedRecords);
+          }
+          watermarks.sources[wmKey] = {
+            mtime_ms: inc.mtimeMs,
+            byte_offset: inc.newOffset,
+            updated_at: new Date(nowMs).toISOString(),
+          };
+          anyNewData = true;
+        }
+      }
+
+      // 5. Incremental Codex CLI (~/.codex/sessions/**/*.jsonl)
+      const effectiveCodexDir = resolveMultiplatformDir(
+        options.codexDir,
+        "AGYCRAFT_CODEX_DIR",
+        hasSandboxOverrides,
+      );
+      if (effectiveCodexDir !== null) {
+        const codexFiles = await listCodexFiles(effectiveCodexDir);
+        for (const filePath of codexFiles) {
+          const wmKey = `codex:${createHash("sha256").update(filePath).digest("hex").slice(0, 12)}`;
+          const prevWm = useDiskRollups ? watermarks.sources[wmKey] : undefined;
+          const inc = await readFileIncrementalLines(filePath, prevWm);
+          if (!inc || inc.lines.length === 0) {
+            continue;
+          }
+          if (
+            !canWrite &&
+            useDiskRollups &&
+            hasExistingDiskRollups &&
+            (!prevWm || inc.resetRequired)
+          ) {
+            return {
+              fallbackToCleanMemory: true,
+              watermarks,
+              hourlyCache,
+              dirtyHourlyMonths,
+              anyNewData,
+            };
+          }
+          const fallbackSessionId = basename(filePath, ".jsonl") || "codex-session";
+          const parsed = parseCodexLines(inc.lines, {
+            salt,
+            fallbackSessionId,
+            initialModel: prevWm?.last_model,
+          });
+          if (parsed.records.length > 0) {
+            await ingestRecords(parsed.records);
+          }
+          watermarks.sources[wmKey] = {
+            mtime_ms: inc.mtimeMs,
+            byte_offset: inc.newOffset,
+            ...(parsed.lastModel ? { last_model: parsed.lastModel } : prevWm?.last_model ? { last_model: prevWm.last_model } : {}),
             updated_at: new Date(nowMs).toISOString(),
           };
           anyNewData = true;

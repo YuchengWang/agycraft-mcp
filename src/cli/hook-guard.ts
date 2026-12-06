@@ -28,9 +28,22 @@ const POLLING_TOOLS = new Set([
 
 const SHELL_TOOLS = new Set(["run_command", "bash", "execute_command"]);
 
+export type HookGuardFormat = "auto" | "agy" | "claude-code";
+export type ResolvedHookGuardFormat = "agy" | "claude-code";
+
 export type HookGuardDecision =
   | { decision: "allow" }
   | { decision: "force_ask"; reason: string };
+
+export type HookGuardOutput =
+  | HookGuardDecision
+  | {
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse";
+        permissionDecision: "allow" | "ask";
+        permissionDecisionReason?: string;
+      };
+    };
 
 export interface HookGuardOptions {
   stdinText?: string;
@@ -40,6 +53,7 @@ export interface HookGuardOptions {
   tailBytes?: number;
   nowMs?: number;
   lang?: string;
+  format?: HookGuardFormat;
 }
 
 interface WatchdogEntry {
@@ -91,6 +105,65 @@ function asRecord(val: unknown): Record<string, unknown> {
     return val as Record<string, unknown>;
   }
   return {};
+}
+
+export function detectHookGuardFormat(
+  rawText: string,
+  format: HookGuardFormat = "auto",
+): ResolvedHookGuardFormat {
+  if (format === "agy" || format === "claude-code") {
+    return format;
+  }
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return "agy";
+  }
+  try {
+    const json = JSON.parse(trimmed) as unknown;
+    if (!json || typeof json !== "object" || Array.isArray(json)) {
+      return "agy";
+    }
+    const parsed = json as Record<string, unknown>;
+    if (parsed.hook_event_name === "PreToolUse") {
+      return "claude-code";
+    }
+    const hasToolCallWrapper =
+      parsed.toolCall !== undefined || parsed.tool_call !== undefined;
+    if (
+      !hasToolCallWrapper &&
+      typeof parsed.tool_name === "string" &&
+      parsed.tool_input !== undefined
+    ) {
+      return "claude-code";
+    }
+  } catch {
+    return "agy";
+  }
+  return "agy";
+}
+
+export function formatHookGuardDecision(
+  decision: HookGuardDecision,
+  format: ResolvedHookGuardFormat,
+): HookGuardOutput {
+  if (format === "agy") {
+    return decision;
+  }
+  if (decision.decision === "force_ask") {
+    return {
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "ask",
+        permissionDecisionReason: decision.reason,
+      },
+    };
+  }
+  return {
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      permissionDecision: "allow",
+    },
+  };
 }
 
 export function parsePreToolUsePayload(rawText: string): ParsedToolCall | null {
@@ -270,7 +343,7 @@ function checkShellGuard(
   args: Record<string, unknown>,
   locale: SupportedLocale,
 ): string | null {
-  if (!SHELL_TOOLS.has(toolName)) {
+  if (!SHELL_TOOLS.has(toolName.toLowerCase())) {
     return null;
   }
 
@@ -374,16 +447,36 @@ function classifyToolOutcome(
   return "neutral";
 }
 
-export async function countTrailingToolErrors(
+function firstNonNegInt(...vals: unknown[]): number {
+  for (const v of vals) {
+    if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
+      return Math.floor(v);
+    }
+  }
+  return 0;
+}
+
+interface TailTranscriptSummary {
+  consecutiveErrors: number;
+  claudeLatestInputTokens: number;
+  claudeIsSidechain: boolean;
+}
+
+export async function inspectTranscriptTail(
   transcriptPath: string,
   tailBytes = DEFAULT_TAIL_BYTES,
-): Promise<number> {
+): Promise<TailTranscriptSummary> {
+  const empty: TailTranscriptSummary = {
+    consecutiveErrors: 0,
+    claudeLatestInputTokens: 0,
+    claudeIsSidechain: false,
+  };
   let handle;
   try {
     handle = await open(transcriptPath, "r");
     const fileStat = await handle.stat();
     if (!fileStat.isFile() || fileStat.size === 0) {
-      return 0;
+      return empty;
     }
 
     const readStart = Math.max(0, fileStat.size - tailBytes);
@@ -402,6 +495,9 @@ export async function countTrailingToolErrors(
     }
 
     let consecutiveErrors = 0;
+    let claudeLatestInputTokens = 0;
+    let claudeIsSidechain = false;
+
     for (const line of tailText.split("\n")) {
       const trimmed = line.trim();
       if (!trimmed) {
@@ -412,6 +508,61 @@ export async function countTrailingToolErrors(
         parsed = JSON.parse(trimmed) as Record<string, unknown>;
       } catch {
         continue;
+      }
+
+      if (parsed.isSidechain === true) {
+        claudeIsSidechain = true;
+      }
+
+      const eventType =
+        typeof parsed.type === "string" ? parsed.type.toLowerCase() : "";
+
+      // Claude Code user line: may contain tool_result blocks or a plain user prompt
+      if (eventType === "user") {
+        const msgObj = asRecord(parsed.message);
+        const content = msgObj.content ?? parsed.content;
+        if (Array.isArray(content)) {
+          let sawToolResult = false;
+          for (const block of content) {
+            const b = asRecord(block);
+            if (b.type === "tool_result") {
+              sawToolResult = true;
+              if (b.is_error === true) {
+                consecutiveErrors += 1;
+              } else {
+                consecutiveErrors = 0;
+              }
+            }
+          }
+          if (!sawToolResult) {
+            consecutiveErrors = 0;
+          }
+          continue;
+        }
+        consecutiveErrors = 0;
+        continue;
+      }
+
+      // Claude Code assistant line: message.usage
+      if (eventType === "assistant" && parsed.message && typeof parsed.message === "object") {
+        const msgObj = asRecord(parsed.message);
+        const msgUsage = asRecord(msgObj.usage);
+        const inputTokens = firstNonNegInt(
+          msgUsage.input_tokens,
+          msgUsage.prompt_tokens,
+        );
+        const cacheCreationTokens = firstNonNegInt(
+          msgUsage.cache_creation_input_tokens,
+        );
+        const cacheReadTokens = firstNonNegInt(
+          msgUsage.cache_read_input_tokens,
+          msgUsage.cache_read_tokens,
+          msgUsage.cached_content_token_count,
+        );
+        const totalInput = inputTokens + cacheCreationTokens + cacheReadTokens;
+        if (totalInput > 0) {
+          claudeLatestInputTokens = totalInput;
+        }
       }
 
       if (isUserLine(parsed)) {
@@ -427,17 +578,35 @@ export async function countTrailingToolErrors(
       }
     }
 
-    return consecutiveErrors;
+    return {
+      consecutiveErrors,
+      claudeLatestInputTokens,
+      claudeIsSidechain,
+    };
   } catch {
-    return 0;
+    return empty;
   } finally {
     await handle?.close().catch(() => {});
   }
 }
 
-export async function runHookGuard(
+export async function countTrailingToolErrors(
+  transcriptPath: string,
+  tailBytes = DEFAULT_TAIL_BYTES,
+): Promise<number> {
+  const summary = await inspectTranscriptTail(transcriptPath, tailBytes);
+  return summary.consecutiveErrors;
+}
+
+export async function runHookGuardFormatted(
   options?: HookGuardOptions,
-): Promise<HookGuardDecision> {
+): Promise<{
+  decision: HookGuardDecision;
+  format: ResolvedHookGuardFormat;
+  output: HookGuardOutput;
+}> {
+  let resolvedFormat: ResolvedHookGuardFormat =
+    options?.format === "claude-code" ? "claude-code" : "agy";
   try {
     const nowMs = options?.nowMs ?? Date.now();
     const locale: SupportedLocale = resolveLocale(options?.lang, process.env);
@@ -446,9 +615,16 @@ export async function runHookGuard(
         ? options.stdinText
         : await readStdinWithTimeout(DEFAULT_STDIN_TIMEOUT_MS);
 
+    resolvedFormat = detectHookGuardFormat(rawStdin, options?.format ?? "auto");
+
     const parsedCall = parsePreToolUsePayload(rawStdin);
     if (!parsedCall) {
-      return allowDecision();
+      const decision = allowDecision();
+      return {
+        decision,
+        format: resolvedFormat,
+        output: formatHookGuardDecision(decision, resolvedFormat),
+      };
     }
 
     const stateFile =
@@ -471,6 +647,12 @@ export async function runHookGuard(
     state.sessions[parsedCall.sessionKey] = updatedEntries;
     await saveWatchdogState(stateFile, state);
 
+    const finalize = (decision: HookGuardDecision) => ({
+      decision,
+      format: resolvedFormat,
+      output: formatHookGuardDecision(decision, resolvedFormat),
+    });
+
     // 1. Polling Loop Guard (>=3 consecutive polling tools or identical calls)
     if (updatedEntries.length >= CONSECUTIVE_POLL_THRESHOLD) {
       const recent = updatedEntries.slice(-CONSECUTIVE_POLL_THRESHOLD);
@@ -480,10 +662,12 @@ export async function runHookGuard(
           e.tool === currentEntry.tool && e.argsHash === currentEntry.argsHash,
       );
       if (allPolling || allIdentical) {
-        return forceAskDecision(
-          locale === "zh"
-            ? `POLLING_LOOP_GUARD: 检测到连续 ${CONSECUTIVE_POLL_THRESHOLD} 次轮询/重复调用 (${currentEntry.tool})，建议 HOLD / COMPACT_NOW 或结束回合等待异步通知。`
-            : `POLLING_LOOP_GUARD: Detected ${CONSECUTIVE_POLL_THRESHOLD} consecutive polling/identical calls (${currentEntry.tool}); HOLD / COMPACT_NOW or yield turn.`,
+        return finalize(
+          forceAskDecision(
+            locale === "zh"
+              ? `POLLING_LOOP_GUARD: 检测到连续 ${CONSECUTIVE_POLL_THRESHOLD} 次轮询/重复调用 (${currentEntry.tool})，建议 HOLD / COMPACT_NOW 或结束回合等待异步通知。`
+              : `POLLING_LOOP_GUARD: Detected ${CONSECUTIVE_POLL_THRESHOLD} consecutive polling/identical calls (${currentEntry.tool}); HOLD / COMPACT_NOW or yield turn.`,
+          ),
         );
       }
     }
@@ -495,7 +679,7 @@ export async function runHookGuard(
       locale,
     );
     if (shellReason) {
-      return forceAskDecision(shellReason);
+      return finalize(forceAskDecision(shellReason));
     }
 
     // 3. O(1) Tail Transcript & Subagent Token Guard
@@ -507,24 +691,53 @@ export async function runHookGuard(
       (await findLatestTranscriptPath(options?.brainDir));
 
     if (!transcriptPath) {
-      return allowDecision();
+      return finalize(allowDecision());
     }
 
     const tailBytes = options?.tailBytes ?? DEFAULT_TAIL_BYTES;
-    const [consecutiveErrors, metrics] = await Promise.all([
-      countTrailingToolErrors(transcriptPath, tailBytes),
+    const [tailSummary, metrics] = await Promise.all([
+      inspectTranscriptTail(transcriptPath, tailBytes),
       extractTranscriptTailLifecycleMetrics(transcriptPath, {
         tailBytes,
         nowMs,
       }),
     ]);
 
-    if (consecutiveErrors >= CONSECUTIVE_ERROR_THRESHOLD) {
-      return forceAskDecision(
-        locale === "zh"
-          ? `CONSECUTIVE_TOOL_ERRORS: 检测到连续 ${consecutiveErrors} 次工具调用失败，请先复盘根因再继续执行。`
-          : `CONSECUTIVE_TOOL_ERRORS: Detected ${consecutiveErrors} consecutive tool errors; pause and diagnose root cause before retrying.`,
+    if (tailSummary.consecutiveErrors >= CONSECUTIVE_ERROR_THRESHOLD) {
+      return finalize(
+        forceAskDecision(
+          locale === "zh"
+            ? `CONSECUTIVE_TOOL_ERRORS: 检测到连续 ${tailSummary.consecutiveErrors} 次工具调用失败，请先复盘根因再继续执行。`
+            : `CONSECUTIVE_TOOL_ERRORS: Detected ${tailSummary.consecutiveErrors} consecutive tool errors; pause and diagnose root cause before retrying.`,
+        ),
       );
+    }
+
+    if (tailSummary.claudeLatestInputTokens > 0) {
+      if (
+        tailSummary.claudeIsSidechain &&
+        tailSummary.claudeLatestInputTokens >= SUBAGENT_CRITICAL_TOKENS
+      ) {
+        return finalize(
+          forceAskDecision(
+            locale === "zh"
+              ? `COMPACT_NOW: 子代理上下文已达 ${Math.round(tailSummary.claudeLatestInputTokens / 1000)}K（>=200K 熔断阈值），请立即收尾并向主代理汇报。`
+              : `COMPACT_NOW: Subagent context reached ${Math.round(tailSummary.claudeLatestInputTokens / 1000)}K (>=200K circuit breaker); wrap up and report back immediately.`,
+          ),
+        );
+      }
+      if (
+        !tailSummary.claudeIsSidechain &&
+        tailSummary.claudeLatestInputTokens >= MAIN_SESSION_CRITICAL_TOKENS
+      ) {
+        return finalize(
+          forceAskDecision(
+            locale === "zh"
+              ? `COMPACT_NOW: 主会话上下文已达 ${Math.round(tailSummary.claudeLatestInputTokens / 1000)}K（>=400K 熔断阈值），请立即执行 /compact 或新开会话。`
+              : `COMPACT_NOW: Main session context reached ${Math.round(tailSummary.claudeLatestInputTokens / 1000)}K (>=400K circuit breaker); run /compact or start a new session immediately.`,
+          ),
+        );
+      }
     }
 
     if (metrics) {
@@ -533,26 +746,42 @@ export async function runHookGuard(
         locale,
       });
       if (!metrics.is_interactive && (metrics.current_input_tokens >= SUBAGENT_CRITICAL_TOKENS || decision.subagent_anomaly)) {
-        return forceAskDecision(
-          locale === "zh"
-            ? `COMPACT_NOW: 子代理上下文已达 ${Math.round(metrics.current_input_tokens / 1000)}K（>=200K 熔断阈值），请立即收尾并向主代理汇报。`
-            : `COMPACT_NOW: Subagent context reached ${Math.round(metrics.current_input_tokens / 1000)}K (>=200K circuit breaker); wrap up and report back immediately.`,
+        return finalize(
+          forceAskDecision(
+            locale === "zh"
+              ? `COMPACT_NOW: 子代理上下文已达 ${Math.round(metrics.current_input_tokens / 1000)}K（>=200K 熔断阈值），请立即收尾并向主代理汇报。`
+              : `COMPACT_NOW: Subagent context reached ${Math.round(metrics.current_input_tokens / 1000)}K (>=200K circuit breaker); wrap up and report back immediately.`,
+          ),
         );
       }
       if (
         metrics.is_interactive &&
         metrics.current_input_tokens >= MAIN_SESSION_CRITICAL_TOKENS
       ) {
-        return forceAskDecision(
-          locale === "zh"
-            ? `COMPACT_NOW: 主会话上下文已达 ${Math.round(metrics.current_input_tokens / 1000)}K（>=400K 熔断阈值），请立即执行 /compact 或新开会话。`
-            : `COMPACT_NOW: Main session context reached ${Math.round(metrics.current_input_tokens / 1000)}K (>=400K circuit breaker); run /compact or start a new session immediately.`,
+        return finalize(
+          forceAskDecision(
+            locale === "zh"
+              ? `COMPACT_NOW: 主会话上下文已达 ${Math.round(metrics.current_input_tokens / 1000)}K（>=400K 熔断阈值），请立即执行 /compact 或新开会话。`
+              : `COMPACT_NOW: Main session context reached ${Math.round(metrics.current_input_tokens / 1000)}K (>=400K circuit breaker); run /compact or start a new session immediately.`,
+          ),
         );
       }
     }
 
-    return allowDecision();
+    return finalize(allowDecision());
   } catch {
-    return allowDecision();
+    const decision = allowDecision();
+    return {
+      decision,
+      format: resolvedFormat,
+      output: formatHookGuardDecision(decision, resolvedFormat),
+    };
   }
+}
+
+export async function runHookGuard(
+  options?: HookGuardOptions,
+): Promise<HookGuardDecision> {
+  const { decision } = await runHookGuardFormatted(options);
+  return decision;
 }

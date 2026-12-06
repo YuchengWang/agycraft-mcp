@@ -10,6 +10,8 @@ export type RuleScope =
   | "global_skill"
   | "project_skill";
 
+export type RulePlatform = "agy" | "claude-code" | "codex" | "cursor" | "shared";
+
 export type AuditSeverity = "ok" | "warn" | "error";
 
 export interface TokenEstimate {
@@ -23,6 +25,7 @@ export interface TokenEstimate {
 export interface AuditedRuleOrSkillItem {
   label: string;
   scope: RuleScope;
+  platform: RulePlatform;
   kind: "rule" | "skill";
   bytes: number;
   resident_tokens: number;
@@ -97,6 +100,9 @@ export interface RulesHygieneOptions {
   homeDir?: string;
   geminiDir?: string;
   agentsDir?: string;
+  claudeDir?: string;
+  codexDir?: string;
+  cursorDir?: string;
   locale?: SupportedLocale;
   topN?: number;
 }
@@ -112,6 +118,7 @@ interface DiscoveredFile {
   fullPath: string;
   label: string;
   scope: RuleScope;
+  platform: RulePlatform;
   kind: "rule" | "skill";
   shadowKey?: string;
 }
@@ -217,7 +224,10 @@ async function listDirEntries(dirPath: string): Promise<string[]> {
   }
 }
 
-async function collectMarkdownFilesRecursive(dirPath: string): Promise<string[]> {
+async function collectMarkdownFilesRecursive(
+  dirPath: string,
+  extensions: readonly string[] = [".md"],
+): Promise<string[]> {
   const results: string[] = [];
   let entries;
   try {
@@ -225,6 +235,10 @@ async function collectMarkdownFilesRecursive(dirPath: string): Promise<string[]>
   } catch {
     return results;
   }
+  const hasAllowedExt = (name: string): boolean => {
+    const lower = name.toLowerCase();
+    return extensions.some((ext) => lower.endsWith(ext));
+  };
   entries.sort((a, b) => a.name.localeCompare(b.name));
   for (const entry of entries) {
     const full = join(dirPath, entry.name);
@@ -232,14 +246,14 @@ async function collectMarkdownFilesRecursive(dirPath: string): Promise<string[]>
       try {
         const s = await stat(full);
         if (s.isDirectory()) {
-          results.push(...(await collectMarkdownFilesRecursive(full)));
-        } else if (s.isFile() && entry.name.toLowerCase().endsWith(".md")) {
+          results.push(...(await collectMarkdownFilesRecursive(full, extensions)));
+        } else if (s.isFile() && hasAllowedExt(entry.name)) {
           results.push(full);
         }
       } catch {
         // ignore broken symlinks
       }
-    } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".md")) {
+    } else if (entry.isFile() && hasAllowedExt(entry.name)) {
       results.push(full);
     }
   }
@@ -250,11 +264,14 @@ async function discoverRulesAndSkills(options: {
   cwd: string;
   geminiDir: string;
   agentsDir: string;
+  claudeDir: string;
+  codexDir: string;
+  cursorDir: string;
 }): Promise<DiscoveredFile[]> {
-  const { cwd, geminiDir, agentsDir } = options;
+  const { cwd, geminiDir, agentsDir, claudeDir, codexDir } = options;
   const discovered: DiscoveredFile[] = [];
 
-  // 1. Global user rules
+  // 1. Global user rules (AGY)
   for (const fileName of ["GEMINI.md", "AGENTS.md"]) {
     const fullPath = join(geminiDir, fileName);
     if (await isRegularFile(fullPath)) {
@@ -262,6 +279,7 @@ async function discoverRulesAndSkills(options: {
         fullPath,
         label: `global:${fileName}`,
         scope: "global_rule",
+        platform: "agy",
         kind: "rule",
       });
     }
@@ -273,8 +291,45 @@ async function discoverRulesAndSkills(options: {
       fullPath,
       label: `global:rules/${rel}`,
       scope: "global_rule",
+      platform: "agy",
       kind: "rule",
       shadowKey: `rules/${rel}`,
+    });
+  }
+
+  // 1b. Global user rules (Claude Code)
+  const claudeGlobalFile = join(claudeDir, "CLAUDE.md");
+  if (await isRegularFile(claudeGlobalFile)) {
+    discovered.push({
+      fullPath: claudeGlobalFile,
+      label: "claude:CLAUDE.md",
+      scope: "global_rule",
+      platform: "claude-code",
+      kind: "rule",
+    });
+  }
+  const claudeGlobalRulesDir = join(claudeDir, "rules");
+  for (const fullPath of await collectMarkdownFilesRecursive(claudeGlobalRulesDir)) {
+    const rel = toPosixRel(claudeGlobalRulesDir, fullPath);
+    discovered.push({
+      fullPath,
+      label: `claude:rules/${rel}`,
+      scope: "global_rule",
+      platform: "claude-code",
+      kind: "rule",
+      shadowKey: `rules/${rel}`,
+    });
+  }
+
+  // 1c. Global user rules (Codex)
+  const codexGlobalFile = join(codexDir, "AGENTS.md");
+  if (await isRegularFile(codexGlobalFile)) {
+    discovered.push({
+      fullPath: codexGlobalFile,
+      label: "codex:AGENTS.md",
+      scope: "global_rule",
+      platform: "codex",
+      kind: "rule",
     });
   }
 
@@ -288,6 +343,7 @@ async function discoverRulesAndSkills(options: {
         fullPath,
         label: `plugin:${pluginName}/rules/${rel}`,
         scope: "plugin_rule",
+        platform: "agy",
         kind: "rule",
         shadowKey: `plugin:${pluginName}/rules/${rel}`,
       });
@@ -305,6 +361,7 @@ async function discoverRulesAndSkills(options: {
         fullPath,
         label: `plugin:${subRulesBase.prefix}/${rel}`,
         scope: "plugin_rule",
+        platform: "agy",
         kind: "rule",
         shadowKey: `rules/${rel}`,
       });
@@ -319,13 +376,14 @@ async function discoverRulesAndSkills(options: {
         fullPath,
         label: `plugin:${pluginName}/rules/${rel}`,
         scope: "plugin_rule",
+        platform: "agy",
         kind: "rule",
         shadowKey: `plugin:${pluginName}/rules/${rel}`,
       });
     }
   }
 
-  // 3. Global skills
+  // 3. Global skills (AGY, shared ~/.agents, Claude Code, Codex)
   for (const pluginName of await listDirEntries(globalPluginsDir)) {
     const pluginSkillsDir = join(globalPluginsDir, pluginName, "skills");
     for (const skillDirName of await listDirEntries(pluginSkillsDir)) {
@@ -335,6 +393,7 @@ async function discoverRulesAndSkills(options: {
           fullPath: skillMd,
           label: `skill:${pluginName}/${skillDirName}`,
           scope: "global_skill",
+          platform: "agy",
           kind: "skill",
         });
       }
@@ -348,6 +407,7 @@ async function discoverRulesAndSkills(options: {
         fullPath: skillMd,
         label: `skill:builtin/${skillDirName}`,
         scope: "global_skill",
+        platform: "agy",
         kind: "skill",
       });
     }
@@ -360,22 +420,58 @@ async function discoverRulesAndSkills(options: {
         fullPath: skillMd,
         label: `skill:${skillDirName}`,
         scope: "global_skill",
+        platform: "shared",
+        kind: "skill",
+      });
+    }
+  }
+  const claudeGlobalSkillsDir = join(claudeDir, "skills");
+  for (const skillDirName of await listDirEntries(claudeGlobalSkillsDir)) {
+    const skillMd = join(claudeGlobalSkillsDir, skillDirName, "SKILL.md");
+    if (await isRegularFile(skillMd)) {
+      discovered.push({
+        fullPath: skillMd,
+        label: `claude-skill:${skillDirName}`,
+        scope: "global_skill",
+        platform: "claude-code",
+        kind: "skill",
+      });
+    }
+  }
+  const codexGlobalSkillsDir = join(codexDir, "skills");
+  for (const skillDirName of await listDirEntries(codexGlobalSkillsDir)) {
+    const skillMd = join(codexGlobalSkillsDir, skillDirName, "SKILL.md");
+    if (await isRegularFile(skillMd)) {
+      discovered.push({
+        fullPath: skillMd,
+        label: `codex-skill:${skillDirName}`,
+        scope: "global_skill",
+        platform: "codex",
         kind: "skill",
       });
     }
   }
 
-  // 4. Project rules
-  for (const fileName of ["GEMINI.md", "AGENTS.md"]) {
-    const fullPath = join(cwd, fileName);
-    if (await isRegularFile(fullPath)) {
-      discovered.push({
-        fullPath,
-        label: `project:${fileName}`,
-        scope: "project_rule",
-        kind: "rule",
-      });
-    }
+  // 4. Project rules (AGY, shared AGENTS.md, Claude Code, Cursor/Windsurf)
+  const geminiProjectFile = join(cwd, "GEMINI.md");
+  if (await isRegularFile(geminiProjectFile)) {
+    discovered.push({
+      fullPath: geminiProjectFile,
+      label: "project:GEMINI.md",
+      scope: "project_rule",
+      platform: "agy",
+      kind: "rule",
+    });
+  }
+  const agentsProjectFile = join(cwd, "AGENTS.md");
+  if (await isRegularFile(agentsProjectFile)) {
+    discovered.push({
+      fullPath: agentsProjectFile,
+      label: "project:AGENTS.md",
+      scope: "project_rule",
+      platform: "shared",
+      kind: "rule",
+    });
   }
   const projectRulesDir = join(cwd, ".agent", "rules");
   for (const fullPath of await collectMarkdownFilesRecursive(projectRulesDir)) {
@@ -384,6 +480,7 @@ async function discoverRulesAndSkills(options: {
       fullPath,
       label: `project:.agent/rules/${rel}`,
       scope: "project_rule",
+      platform: "agy",
       kind: "rule",
       shadowKey: `rules/${rel}`,
     });
@@ -397,24 +494,83 @@ async function discoverRulesAndSkills(options: {
         fullPath,
         label: `project:.agent/plugins/${pluginName}/rules/${rel}`,
         scope: "project_rule",
+        platform: "agy",
         kind: "rule",
         shadowKey: `plugin:${pluginName}/rules/${rel}`,
       });
     }
   }
 
+  // 4b. Claude Code project rules
+  for (const claudeProj of [
+    { path: join(cwd, "CLAUDE.md"), label: "project:CLAUDE.md" },
+    { path: join(cwd, ".claude", "CLAUDE.md"), label: "project:.claude/CLAUDE.md" },
+  ]) {
+    if (await isRegularFile(claudeProj.path)) {
+      discovered.push({
+        fullPath: claudeProj.path,
+        label: claudeProj.label,
+        scope: "project_rule",
+        platform: "claude-code",
+        kind: "rule",
+      });
+    }
+  }
+  const claudeProjectRulesDir = join(cwd, ".claude", "rules");
+  for (const fullPath of await collectMarkdownFilesRecursive(claudeProjectRulesDir)) {
+    const rel = toPosixRel(claudeProjectRulesDir, fullPath);
+    discovered.push({
+      fullPath,
+      label: `project:.claude/rules/${rel}`,
+      scope: "project_rule",
+      platform: "claude-code",
+      kind: "rule",
+      shadowKey: `rules/${rel}`,
+    });
+  }
+
+  // 4c. Cursor/Windsurf project rules
+  for (const cursorRootFile of [
+    { path: join(cwd, ".cursorrules"), label: "cursor:.cursorrules" },
+    { path: join(cwd, ".windsurfrules"), label: "cursor:.windsurfrules" },
+  ]) {
+    if (await isRegularFile(cursorRootFile.path)) {
+      discovered.push({
+        fullPath: cursorRootFile.path,
+        label: cursorRootFile.label,
+        scope: "project_rule",
+        platform: "cursor",
+        kind: "rule",
+      });
+    }
+  }
+  const cursorProjectRulesDir = join(cwd, ".cursor", "rules");
+  for (const fullPath of await collectMarkdownFilesRecursive(cursorProjectRulesDir, [".mdc", ".md"])) {
+    const rel = toPosixRel(cursorProjectRulesDir, fullPath);
+    discovered.push({
+      fullPath,
+      label: `cursor:.cursor/rules/${rel}`,
+      scope: "project_rule",
+      platform: "cursor",
+      kind: "rule",
+      shadowKey: `rules/${rel}`,
+    });
+  }
+
   // 5. Project skills
   for (const skillsRoot of [
-    join(cwd, ".agent", "skills"),
-    join(cwd, ".agents", "skills"),
+    { dir: join(cwd, ".agent", "skills"), platform: "agy" as const, prefix: "project-skill" },
+    { dir: join(cwd, ".agents", "skills"), platform: "shared" as const, prefix: "project-skill" },
+    { dir: join(cwd, ".claude", "skills"), platform: "claude-code" as const, prefix: "project-claude-skill" },
   ]) {
-    for (const skillDirName of await listDirEntries(skillsRoot)) {
-      const skillMd = join(skillsRoot, skillDirName, "SKILL.md");
+    for (const skillDirName of await listDirEntries(skillsRoot.dir)) {
+      const skillMd = join(skillsRoot.dir, skillDirName, "SKILL.md");
       if (await isRegularFile(skillMd)) {
         discovered.push({
           fullPath: skillMd,
-          label: `project-skill:${skillDirName}`,
+          label: `${skillsRoot.prefix}:${skillDirName}`,
           scope: "project_skill",
+          platform: skillsRoot.platform,
           kind: "skill",
         });
       }
@@ -521,10 +677,20 @@ export async function analyzeRulesAndSkillsHygiene(
   const homeDir = options?.homeDir ?? homedir();
   const geminiDir = options?.geminiDir ?? join(homeDir, ".gemini");
   const agentsDir = options?.agentsDir ?? join(homeDir, ".agents");
+  const claudeDir = options?.claudeDir ?? join(homeDir, ".claude");
+  const codexDir = options?.codexDir ?? join(homeDir, ".codex");
+  const cursorDir = options?.cursorDir ?? join(homeDir, ".cursor");
   const locale: SupportedLocale = options?.locale ?? "en";
   const topN = options?.topN ?? 5;
 
-  const discovered = await discoverRulesAndSkills({ cwd, geminiDir, agentsDir });
+  const discovered = await discoverRulesAndSkills({
+    cwd,
+    geminiDir,
+    agentsDir,
+    claudeDir,
+    codexDir,
+    cursorDir,
+  });
   const seenRealPaths = new Set<string>();
   let deduplicatedSymlinks = 0;
 
@@ -570,6 +736,7 @@ export async function analyzeRulesAndSkillsHygiene(
       const item: AuditedRuleOrSkillItem = {
         label: candidate.label,
         scope: candidate.scope,
+        platform: candidate.platform,
         kind: "rule",
         bytes: est.bytes,
         resident_tokens: est.tokens,
@@ -600,6 +767,7 @@ export async function analyzeRulesAndSkillsHygiene(
       const item: AuditedRuleOrSkillItem = {
         label: safeLabel,
         scope: candidate.scope,
+        platform: candidate.platform,
         kind: "skill",
         bytes: fmEst.bytes + bodyEst.bytes,
         resident_tokens: fmEst.tokens,

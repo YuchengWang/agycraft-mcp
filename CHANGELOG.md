@@ -5,6 +5,22 @@ All notable changes to `agycraft-mcp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-06
+
+### Added
+
+- **Multi-Platform Session Collectors (`claude-code` & `codex`)**:
+  - Added `src/collectors/claude-code.ts` to parse `~/.claude/projects/**/*.jsonl` with `message.id` / `requestId` streaming deduplication, `isSidechain` subagent attribution, `cache_read_input_tokens` + `cache_creation_input_tokens` mapping, `tool_use`/`tool_result` error detection, and `429` attribution.
+  - Added `src/collectors/codex.ts` to parse `~/.codex/sessions/**/*.jsonl` using single-source `event_msg:token_count` (`last_token_usage`, ignoring duplicate `token_usage_record`), `parent_thread_id` / `source.subagent` attribution, `cached_input_tokens` + `reasoning_output_tokens`, and non-zero `exit_code` error attribution.
+  - Extended `src/privacy.ts` (`ALLOWED_PRODUCTS` / `ALLOWED_PROVIDERS`), `src/storage/rollups.ts`, and `analyze_token_usage` (`product: "agy" | "gemini-cli" | "claude-code" | "codex" | "all"`).
+- **Multi-Platform Rules & MCP Audit (`rules-hygiene.ts` & `mcp-audit.ts`)**:
+  - Extended `rules-hygiene` to discover and tag `claude-code` (`CLAUDE.md`, `.claude/rules/`, `.claude/skills/`), `codex` (`~/.codex/AGENTS.md`, `~/.codex/skills/`), and `cursor` (`.cursorrules`, `.cursor/rules/*.{mdc,md}`, `.windsurfrules`).
+  - Extended `mcp-audit` to parse `~/.claude.json` (global + per-project overrides), `~/.codex/config.toml` (`[mcp_servers.*]` via zero-dependency TOML section parser), and `~/.cursor/mcp.json` / `.cursor/mcp.json` with strict privacy redaction.
+- **Cross-Platform `hook-guard` (`--format auto|agy|claude-code`) & `setup.ts` Snippets**:
+  - Added Claude Code `PreToolUse` protocol output (`hookSpecificOutput.permissionDecision: "ask" | "allow"`), auto-detection from `hook_event_name: "PreToolUse"` / `tool_name` + `tool_input`, and Claude Code JSONL tail inspection (`tool_result` `is_error`, `isSidechain` `>=200K`).
+  - Added Claude Code `PreToolUse` / `claude mcp add` and Codex `config.toml` snippets to `setup.ts`.
+- **Multi-Platform Verification Suite (`verification/v0.4.0/`)**: Added real-host E2E benchmarks across AGY, Claude Code (`5` sessions / `1.85M` tokens), Codex (`25` sessions / `677.88M` tokens), and Cursor configs.
+
 ## [0.3.2] - 2026-12-06
 
 ### Added

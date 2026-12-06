@@ -270,4 +270,90 @@ describe("Rules & Skills Hygiene Audit (v0.3.2)", () => {
       expect(jsonDump).not.toContain(sensitive);
     }
   });
+
+  it("discovers Claude Code, Codex, and Cursor/Windsurf rules & skills with platform tags and redaction", async () => {
+    const claudeDir = join(homeDir, ".claude");
+    const codexDir = join(homeDir, ".codex");
+    const cursorDir = join(homeDir, ".cursor");
+    mkdirSync(join(claudeDir, "rules", "nested"), { recursive: true });
+    mkdirSync(join(claudeDir, "skills", "claude-helper"), { recursive: true });
+    mkdirSync(join(codexDir, "skills", "codex-helper"), { recursive: true });
+    mkdirSync(join(cwdDir, ".claude", "rules"), { recursive: true });
+    mkdirSync(join(cwdDir, ".claude", "skills", "proj-claude"), { recursive: true });
+    mkdirSync(join(cwdDir, ".cursor", "rules"), { recursive: true });
+
+    const secretBody = "TOP_SECRET_MULTI_PLATFORM_BODY_DO_NOT_LEAK_777";
+
+    // Claude Code global & project
+    writeFileSync(join(claudeDir, "CLAUDE.md"), `${secretBody}\nClaude global.\n`, "utf8");
+    writeFileSync(join(claudeDir, "rules", "nested", "style.md"), "Claude nested rule.\n", "utf8");
+    writeFileSync(
+      join(claudeDir, "skills", "claude-helper", "SKILL.md"),
+      "---\nname: claude-helper\ndescription: Global claude skill.\n---\nBody.\n",
+      "utf8",
+    );
+    writeFileSync(join(cwdDir, "CLAUDE.md"), "Project CLAUDE root.\n", "utf8");
+    writeFileSync(join(cwdDir, ".claude", "CLAUDE.md"), "Project .claude/CLAUDE.md.\n", "utf8");
+    writeFileSync(join(cwdDir, ".claude", "rules", "api.md"), "Claude project rule.\n", "utf8");
+    writeFileSync(
+      join(cwdDir, ".claude", "skills", "proj-claude", "SKILL.md"),
+      "---\nname: proj-claude\ndescription: Project claude skill.\n---\nBody.\n",
+      "utf8",
+    );
+
+    // Codex global
+    writeFileSync(join(codexDir, "AGENTS.md"), "Codex global agents.\n", "utf8");
+    writeFileSync(
+      join(codexDir, "skills", "codex-helper", "SKILL.md"),
+      "---\nname: codex-helper\ndescription: Codex skill.\n---\nBody.\n",
+      "utf8",
+    );
+
+    // Cursor / Windsurf project
+    writeFileSync(join(cwdDir, ".cursorrules"), "Cursor legacy rules.\n", "utf8");
+    writeFileSync(join(cwdDir, ".cursor", "rules", "ts.mdc"), "Cursor MDC rule.\n", "utf8");
+    writeFileSync(join(cwdDir, ".cursor", "rules", "lint.md"), "Cursor MD rule.\n", "utf8");
+    writeFileSync(join(cwdDir, ".windsurfrules"), "Windsurf rules.\n", "utf8");
+
+    // Symlinked duplicate from Codex skill into Claude skills -> should be deduplicated
+    mkdirSync(join(claudeDir, "skills", "codex-dup"), { recursive: true });
+    symlinkSync(
+      join(codexDir, "skills", "codex-helper", "SKILL.md"),
+      join(claudeDir, "skills", "codex-dup", "SKILL.md"),
+    );
+
+    const report = await analyzeRulesAndSkillsHygiene({
+      cwd: cwdDir,
+      homeDir,
+      geminiDir,
+      agentsDir,
+      claudeDir,
+      codexDir,
+      cursorDir,
+      topN: 20,
+    });
+
+    // 10 rule files: 5 claude-code + 1 codex + 4 cursor
+    expect(report.totals.rule_files).toBe(10);
+    // 3 unique skill files (1 symlink deduplicated)
+    expect(report.totals.skill_files).toBe(3);
+    expect(report.totals.deduplicated_symlinks).toBe(1);
+
+    const byLabel = new Map(report.top_resident_items.map((i) => [i.label, i]));
+    expect(byLabel.get("claude:CLAUDE.md")?.platform).toBe("claude-code");
+    expect(byLabel.get("claude:rules/nested/style.md")?.platform).toBe("claude-code");
+    expect(byLabel.get("project:CLAUDE.md")?.platform).toBe("claude-code");
+    expect(byLabel.get("project:.claude/CLAUDE.md")?.platform).toBe("claude-code");
+    expect(byLabel.get("project:.claude/rules/api.md")?.platform).toBe("claude-code");
+    expect(byLabel.get("codex:AGENTS.md")?.platform).toBe("codex");
+    expect(byLabel.get("cursor:.cursorrules")?.platform).toBe("cursor");
+    expect(byLabel.get("cursor:.cursor/rules/ts.mdc")?.platform).toBe("cursor");
+    expect(byLabel.get("cursor:.cursor/rules/lint.md")?.platform).toBe("cursor");
+    expect(byLabel.get("cursor:.windsurfrules")?.platform).toBe("cursor");
+
+    const serialized = JSON.stringify(report);
+    for (const sensitive of [rootDir, homeDir, cwdDir, "alice", "secret-proj", secretBody]) {
+      expect(serialized).not.toContain(sensitive);
+    }
+  });
 });
