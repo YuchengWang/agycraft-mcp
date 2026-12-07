@@ -420,6 +420,8 @@ describe("CLI commands (doctor, setup, clear-local-data)", () => {
     const formatted = formatDoctorCostReport(costReport);
     expect(formatted).toContain("Shadow Cost (Shared Quota Pressure)");
     expect(formatted).toContain("Estimated GCP / API Spend");
+    expect(formatted).toContain("agycraft-mcp Snapshot (5h, 100% local)");
+    expect(formatted).toContain("npx -y agycraft-mcp@latest doctor --cost --window 24h");
 
     const serialized = JSON.stringify(costReport) + formatted;
     expect(serialized).not.toContain("session_hash");

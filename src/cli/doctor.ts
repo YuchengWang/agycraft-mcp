@@ -1105,5 +1105,44 @@ export function formatDoctorCostReport(report: DoctorCostReport): string {
   for (const note of report.notes) {
     lines.push(`Note: ${note}`);
   }
+
+  if (report.auth_groups.length > 0) {
+    const totalUsd = report.auth_groups.reduce((acc, g) => acc + g.estimated_total_usd, 0);
+    const totalSaved = report.auth_groups.reduce(
+      (acc, g) => acc + g.estimated_cache_savings_usd,
+      0,
+    );
+    const weightedCachePct =
+      report.total_requests > 0
+        ? Math.round(
+            (report.by_model_auth.reduce(
+              (acc, r) => acc + r.cache_hit_rate_pct * r.requests,
+              0,
+            ) /
+              report.total_requests) *
+              10,
+          ) / 10
+        : 0;
+    const topRow = [...report.by_model_auth].sort(
+      (a, b) => b.estimated_total_usd - a.estimated_total_usd,
+    )[0];
+
+    lines.push("");
+    lines.push(`╭─ agycraft-mcp Snapshot (${report.window}, 100% local) ─────────────────────`);
+    lines.push(
+      `│ Requests: ${report.total_requests.toLocaleString()} | Tokens: ${report.total_tokens.toLocaleString()} | 429s: ${report.rate_limit_429_count}`,
+    );
+    lines.push(
+      `│ Est./Shadow Spend: ~$${totalUsd.toFixed(2)} | Cache Hit: ${weightedCachePct}% (saved ~$${totalSaved.toFixed(2)})`,
+    );
+    if (topRow) {
+      lines.push(
+        `│ Top Model: ${topRow.model} (${topRow.auth_mode}) ~$${topRow.estimated_total_usd.toFixed(2)}`,
+      );
+    }
+    lines.push("│ Try it: npx -y agycraft-mcp@latest doctor --cost --window 24h");
+    lines.push("╰───────────────────────────────────────────────────────────────");
+  }
+
   return lines.join("\n");
 }

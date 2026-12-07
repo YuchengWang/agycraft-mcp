@@ -7,6 +7,14 @@ Privacy-first local MCP server, runtime circuit breaker & offline CLI doctor for
 
 > **Independent community project. Not affiliated with or endorsed by Google.**
 
+## Instant 24h Quota Audit (Zero Install, 100% Local)
+
+> **Privacy-First**: Reads local numeric metadata only. Zero prompts, source code, or file paths ever leave your machine.
+
+```bash
+npx -y agycraft-mcp@latest doctor --cost --window 24h
+```
+
 ## Why agycraft-mcp?
 
 - **Preflight, Rules & MCP Hygiene (`audit_environment`, `doctor`, `mcp-audit`, `preflight`)**: Catch broken configs, dead local MCP entrypoints, bloated global/project rules (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/*.mdc`, `SKILL.md` frontmatter), and heavy MCP schemas across **AGY, Claude Code, Codex, and Cursor** *before* your session stalls — without proxying or spawning any MCP server.
