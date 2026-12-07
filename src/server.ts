@@ -754,22 +754,36 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
   // 4. lookup_model_guide
   server.tool(
     "lookup_model_guide",
-    "Recommend the right Gemini, Antigravity, or Anthropic model (or Orchestrator pairing) for a given task, check deprecation status & shared-bucket cost tier, and optionally inspect official before->after chronicle history.",
+    "Look up curated Gemini, Antigravity, and Anthropic model profiles, check deprecation/sunset status and shared-bucket cost tiers, and get Orchestrator + Worker model pairings for a task. Returns matching `models[]` (specs, `best_for`, `lifecycle`, `quota_profile`), `orchestrator_recipes`, `deprecation_warnings`, and optional `chronicle` release history. Note: `model_id` takes precedence over `task`; omit both to list all models for the selected `provider`. Use `get_ecosystem_status` instead for live upstream outages or quota reset countdowns, and `analyze_token_usage` for actual local spend.",
     {
-      task: z.string().optional().describe("Task description (e.g. 'architecture', 'multi-file refactor', 'quick qa', 'batch')."),
-      model_id: z.string().optional().describe("Specific model id, api_model_id, or codename (e.g. 'neon', 'hydrogen', 'argon', 'gemini-3.8-flash')."),
+      task: z
+        .string()
+        .optional()
+        .describe(
+          "Task intent used to rank top 3 active models when `model_id` is omitted (e.g. 'architecture', 'planning', 'multi-file refactor', 'fast edit', 'batch'). Ignored if `model_id` is provided.",
+        ),
+      model_id: z
+        .string()
+        .optional()
+        .describe(
+          "Exact or partial model id, api_model_id, alias, or codename to look up (e.g. 'neon', 'hydrogen', 'argon', 'gemini-3.8-flash'). Takes precedence over `task`.",
+        ),
       provider: z
         .enum(["google", "antigravity", "anthropic", "all"])
         .default("all")
-        .describe("Filter recommendations by model provider ('google', 'antigravity', 'anthropic', or 'all')."),
+        .describe(
+          "Filter results by provider or product availability: 'google', 'antigravity', 'anthropic', or 'all' (default).",
+        ),
       include_history: z
         .boolean()
         .default(false)
-        .describe("When true, include official model release/deprecation chronicle history in the response."),
+        .describe(
+          "When true, attach official model release and deprecation `chronicle` entries (default: false).",
+        ),
       lang: z
         .enum(["en", "zh", "auto"])
         .default("auto")
-        .describe("Output language ('en', 'zh', or 'auto' from AGYCRAFT_LANG / system locale)."),
+        .describe("Output language: 'en', 'zh', or 'auto' (default, resolves from AGYCRAFT_LANG / system locale)."),
     },
     async ({ task, model_id, provider, include_history, lang }) => {
       const effectiveLocale =
@@ -1109,23 +1123,23 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
     "audit_environment",
     {
       description:
-        "Run a 100% local static audit of MCP servers (per-turn lazy manifest vs full-schema tokens, dead local entrypoints, duplicate scopes, stale caches) and workspace rules/skills hygiene without spawning any MCP subprocesses or reading secrets. Call this when asked to audit MCP config, rules/skills overhead, or environment health.",
+        "Run a 100% local, read-only static audit of MCP server configurations (AGY, Claude Code, Codex, Cursor), per-turn lazy manifest vs full-schema token overhead, dead local entrypoints, global/project shadow duplicates, stale schema caches, and workspace rules/skills hygiene — without spawning MCP subprocesses or reading secrets. Returns `status`, `summary`, `mcp_summary`, `rules_hygiene`, `mcp_checks`, `doctor_issues`, and `recommendations` (plus full server/cache arrays when `include_details` is true). Use this tool for static config and schema hygiene auditing; use `get_saving_recommendations` instead for runtime session log, token snowball, or polling loop diagnostics.",
       inputSchema: {
         cwd: z
           .string()
           .optional()
           .describe(
-            "Workspace root directory to scan for project MCP configs, rules, and skills (defaults to current working directory).",
+            "Workspace root directory to scan for project MCP configs (.mcp.json, .agent/plugins/, .cursor/mcp.json), rules, and skills (defaults to current working directory).",
           ),
         lang: z
           .enum(["en", "zh"])
           .optional()
-          .describe("Response language ('en' or 'zh'). Auto-detected if omitted."),
+          .describe("Response language ('en' or 'zh'). Auto-detected from AGYCRAFT_LANG / system locale when omitted."),
         include_details: z
           .boolean()
           .optional()
           .describe(
-            "When true, include per-server MCP breakdowns and full doctor check items. Defaults to false for a compact summary.",
+            "When true, include `global_servers`, `project_servers`, and `stale_caches` arrays plus all passing `doctor_issues`. Defaults to false for a compact summary.",
           ),
       },
     },
