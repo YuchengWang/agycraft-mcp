@@ -17,19 +17,58 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Fetch latest snapshots from modelcraft-data
+        id: sync
         run: |
           BASE_URL="https://raw.githubusercontent.com/YuchengWang/modelcraft-data/main/data/v1"
           FILES="channels.json chronicle.json diagnosis.json models.json quotas.json status.json updates.json"
+          changed="false"
           for file in $FILES; do
             tmp_file=$(mktemp)
             if curl -fsSL --retry 3 "${BASE_URL}/${file}" -o "$tmp_file"; then
-              if node -e "const fs = require('fs'); const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf8')); if (!data || typeof data !== 'object') process.exit(1);" "$tmp_file"; then
-                mv "$tmp_file" "snapshots/${file}"
-                echo "Synced snapshots/${file}"
-              else
+              status=$(node -e '
+                const fs = require("node:fs");
+                const [nextPath, curPath] = process.argv.slice(1);
+                const nextData = JSON.parse(fs.readFileSync(nextPath, "utf8"));
+                if (!nextData || typeof nextData !== "object" || Array.isArray(nextData)) {
+                  process.exit(1);
+                }
+                const normalize = (val, isRoot = false) => {
+                  if (Array.isArray(val)) return val.map((item) => normalize(item, false));
+                  if (val && typeof val === "object") {
+                    const out = {};
+                    for (const key of Object.keys(val).sort()) {
+                      if (isRoot && key === "generated_at") continue;
+                      out[key] = normalize(val[key], false);
+                    }
+                    return out;
+                  }
+                  return val;
+                };
+                if (fs.existsSync(curPath)) {
+                  try {
+                    const curData = JSON.parse(fs.readFileSync(curPath, "utf8"));
+                    if (JSON.stringify(normalize(curData, true)) === JSON.stringify(normalize(nextData, true))) {
+                      process.stdout.write("unchanged");
+                      process.exit(0);
+                    }
+                  } catch {
+                    // Local file invalid; overwrite with fetched snapshot.
+                  }
+                }
+                process.stdout.write("changed");
+              ' "$tmp_file" "snapshots/${file}") || {
                 rm -f "$tmp_file"
                 echo "Skipped invalid JSON for ${file}" >&2
                 exit 1
+              }
+
+              if [ "$status" = "unchanged" ]; then
+                rm -f "$tmp_file"
+                echo "Skipped snapshots/${file} (no semantic changes outside generated_at)"
+              else
+                mv "$tmp_file" "snapshots/${file}"
+                echo "Synced snapshots/${file}"
+                changed="true"
               fi
             else
               rm -f "$tmp_file"
@@ -37,8 +76,31 @@ jobs:
               exit 1
             fi
           done
+          echo "changed=${changed}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup pnpm
+        if: steps.sync.outputs.changed == 'true'
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        if: steps.sync.outputs.changed == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        if: steps.sync.outputs.changed == 'true'
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify snapshots against typecheck, tests, and build
+        if: steps.sync.outputs.changed == 'true'
+        run: pnpm typecheck && pnpm test && pnpm build
 
       - name: Create Pull Request if snapshots changed
+        if: steps.sync.outputs.changed == 'true'
         uses: peter-evans/create-pull-request@v8
         with:
           commit-message: "chore(snapshots): sync bundled snapshots from modelcraft-data"
