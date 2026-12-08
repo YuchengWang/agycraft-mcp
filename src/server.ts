@@ -425,6 +425,12 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
                   below_kv_cache_threshold_requests: tot.below_kv_cache_threshold_requests,
                   estimated_total_usd: tot.estimated_total_usd,
                   estimated_cache_savings_usd: tot.estimated_cache_savings_usd,
+                  headline:
+                    effectiveLocale === "zh"
+                      ? `${window} 累计 ${(tot.total_tokens / 1_000_000).toFixed(1)}M tokens | KV 缓存命中 ${tot.cache_hit_rate_pct}%（省下 ~$${tot.estimated_cache_savings_usd.toFixed(2)}）`
+                      : `${window}: ${(tot.total_tokens / 1_000_000).toFixed(1)}M tokens | ${tot.cache_hit_rate_pct}% KV cache saved ~$${tot.estimated_cache_savings_usd.toFixed(2)}`,
+                  localization_hint:
+                    "Present these metrics and headline in the user's active conversation language.",
                   ...(pollingWasteSummary
                     ? { polling_waste_summary: pollingWasteSummary }
                     : {}),

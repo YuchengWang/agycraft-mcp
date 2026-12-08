@@ -177,5 +177,14 @@ export function formatMcpAuditReport(
     }
   }
 
+  lines.push(
+    "",
+    `╭─ agycraft-mcp MCP Diet Receipt (100% local) ──────────────────────────`,
+    `│ Active: ${report.combined.active_servers}/${report.combined.configured_servers} servers (${report.combined.total_tools} tools)`,
+    `│ Schema: ${report.combined.full_schema_tokens.toLocaleString()} tok → Lazy: ${report.combined.per_turn_manifest_tokens.toLocaleString()} tok (${report.combined.estimated_lazy_savings_pct}% saved/turn)`,
+    "│ Try it: npx -y agycraft-mcp@latest mcp-audit",
+    "╰───────────────────────────────────────────────────────────────────────",
+  );
+
   return lines.join("\n");
 }

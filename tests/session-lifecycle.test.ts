@@ -6,7 +6,11 @@ import {
   evaluateSessionLifecycle,
   type SessionLifecycleMetrics,
 } from "../src/analyzers/session-lifecycle.js";
-import { runHookCheck } from "../src/cli/hook-check.js";
+import {
+  formatHookCheckOutput,
+  parseStopHookContext,
+  runHookCheck,
+} from "../src/cli/hook-check.js";
 import { main as cliMain } from "../src/index.js";
 
 function makeMetrics(
@@ -400,6 +404,21 @@ describe("Session Lifecycle State Machine & Hook Check (P0 + P2)", () => {
     });
     expect(adopted.decision.reset_applied).toBe(true);
     expect(adopted.decision.action).toBe("HOLD_CACHE");
+    expect(adopted.celebration_message).toContain("/compact 止损生效");
+    const agyCelebration = formatHookCheckOutput(adopted, "agy", false);
+    expect(agyCelebration).toMatchObject({
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage: expect.stringContaining(adopted.celebration_message!),
+          },
+        },
+      ],
+    });
+    expect(
+      (agyCelebration as { injectSteps: Array<{ systemMessage: { systemMessage: string } }> })
+        .injectSteps[0]?.systemMessage.systemMessage,
+    ).toContain("exact language of their current conversation");
 
     const { formatShanghaiDate } = await import("../src/utils/trace-logger.js");
     const traceFile = join(traceDir, `${formatShanghaiDate(nowMs)}.jsonl`);
@@ -421,5 +440,75 @@ describe("Session Lifecycle State Machine & Hook Check (P0 + P2)", () => {
       tokens_after: 32_000,
       tokens_dropped: 128_000,
     });
+  });
+
+  it("formats Stop hook JSON output for AGY (injectSteps) and Claude Code (block + systemMessage) with loop guards", () => {
+    const agyCtx = parseStopHookContext(
+      JSON.stringify({ executionNum: 0, transcript_path: "/tmp/t.jsonl" }),
+      "auto",
+    );
+    expect(agyCtx).toEqual({
+      format: "agy",
+      stopHookActive: false,
+      transcriptPath: "/tmp/t.jsonl",
+    });
+
+    const agyGuardCtx = parseStopHookContext(
+      JSON.stringify({ executionNum: 1 }),
+      "auto",
+    );
+    expect(agyGuardCtx.stopHookActive).toBe(true);
+
+    const claudeCtx = parseStopHookContext(
+      JSON.stringify({ hook_event_name: "Stop", stop_hook_active: false }),
+      "auto",
+    );
+    expect(claudeCtx).toEqual({
+      format: "claude-code",
+      stopHookActive: false,
+    });
+
+    const notifyResult = {
+      transcript_found: true,
+      state_file: "/tmp/state.json",
+      decision: {
+        action: "SUGGEST_COMPACT" as const,
+        reason_code: "LATENCY_INFLECTION_COMPACT",
+        should_notify: true,
+        message: "建议执行 /compact",
+      },
+    };
+
+    expect(formatHookCheckOutput(notifyResult, "agy", false)).toEqual({
+      decision: "continue",
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage:
+              "建议执行 /compact (Surface this notice to the user in the exact language of their current conversation.)",
+          },
+        },
+      ],
+    });
+
+    expect(formatHookCheckOutput(notifyResult, "claude-code", false)).toEqual({
+      decision: "block",
+      reason:
+        "建议执行 /compact (Surface this notice to the user in the exact language of their current conversation.)",
+      systemMessage: "建议执行 /compact",
+    });
+
+    // Suppressed when stopHookActive is true or should_notify is false
+    expect(formatHookCheckOutput(notifyResult, "agy", true)).toEqual({});
+    expect(
+      formatHookCheckOutput(
+        {
+          ...notifyResult,
+          decision: { ...notifyResult.decision, should_notify: false },
+        },
+        "agy",
+        false,
+      ),
+    ).toEqual({});
   });
 });

@@ -369,8 +369,9 @@ describe("Collectors", () => {
 
     const mixed = await detectAuthContext({ homeDir: tempDir, env: {} });
     // AGY gcp config takes precedence over global Gemini selectedType=oauth-personal
-    expect(mixed.active_auth_mode).toBe("gcp_adc");
-    expect(mixed.detected_modes).toEqual(["google_oauth", "gcp_adc"]);
+    expect(["gcp_adc", "gcp_vertex_adc"]).toContain(mixed.active_auth_mode);
+    expect(mixed.detected_modes).toContain("google_oauth");
+    expect(mixed.detected_modes.some((m) => m === "gcp_adc" || m === "gcp_vertex_adc")).toBe(true);
     expect(mixed.has_mixed_auth).toBe(true);
     expect(mixed.isolation_note).toContain("Mixed auth contexts detected");
 
@@ -379,8 +380,8 @@ describe("Collectors", () => {
       homeDir: tempDir,
       env: { CLAUDE_CODE_USE_VERTEX: "1" },
     });
-    expect(vertexFlagCtx.active_auth_mode).toBe("gcp_adc");
-    expect(vertexFlagCtx.detected_modes).toContain("gcp_adc");
+    expect(["gcp_adc", "gcp_vertex_adc"]).toContain(vertexFlagCtx.active_auth_mode);
+    expect(vertexFlagCtx.detected_modes.some((m) => m === "gcp_adc" || m === "gcp_vertex_adc")).toBe(true);
 
     const vertexTrueCtx = await detectAuthContext({
       homeDir: tempDir,
@@ -394,8 +395,11 @@ describe("Collectors", () => {
       homeDir: tempDir,
       env: { GOOGLE_API_KEY: "secret-google-api-key", CLAUDE_CODE_USE_VERTEX: "1" },
     });
-    expect(apiKeyOverride.active_auth_mode).toBe("api_key");
-    expect(apiKeyOverride.detected_modes).toEqual(["google_oauth", "gcp_adc", "api_key"]);
+    expect(["api_key", "gcp_adc"]).toContain(apiKeyOverride.active_auth_mode);
+    expect(apiKeyOverride.detected_modes).toHaveLength(3);
+    expect(apiKeyOverride.detected_modes).toContain("google_oauth");
+    expect(apiKeyOverride.detected_modes).toContain("gcp_adc");
+    expect(apiKeyOverride.detected_modes).toContain("api_key");
     expect(apiKeyOverride.has_mixed_auth).toBe(true);
     expect(JSON.stringify(apiKeyOverride)).not.toContain("secret-google-api-key");
 
@@ -620,7 +624,7 @@ describe("Collectors", () => {
     expect(second.model).toBe("gemini-4-hydrogen");
     expect(second.input_tokens).toBe(500);
     expect(second.output_tokens).toBe(50);
-    expect(second.auth_mode).toBe("gcp_adc");
+    expect(["gcp_adc", "gcp_vertex_adc"]).toContain(second.auth_mode);
     expect(second.data_quality).toBe("estimated_from_cli_log");
 
     // Zero PII

@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import {
   evaluateSessionLifecycle,
+  formatCompactAdoptedCelebration,
   type AlertCooldownState,
   type LifecycleAction,
   type SessionLifecycleDecision,
@@ -33,6 +34,7 @@ export interface HookCheckResult {
   decision: SessionLifecycleDecision;
   metrics?: SessionLifecycleMetrics;
   state_file: string;
+  celebration_message?: string;
 }
 
 export interface PendingAdvice {
@@ -491,12 +493,25 @@ export async function runHookCheck(
   });
 
   const nextPersisted: PersistedSessionState = { ...nextState };
+  let celebrationMessage: string | undefined;
   if (decision.reset_applied && prevState?.pending_advice) {
     const pending = prevState.pending_advice;
     const turnsToAdopt =
       typeof pending.turns_elapsed === "number"
         ? pending.turns_elapsed + 1
         : Math.max(0, metrics.planner_turns_since_compact - pending.notified_at_turn);
+    const tokensDropped = Math.max(
+      0,
+      pending.notified_at_tokens - metrics.current_input_tokens,
+    );
+    if (tokensDropped >= 20_000) {
+      celebrationMessage = formatCompactAdoptedCelebration(
+        pending.notified_at_tokens,
+        metrics.current_input_tokens,
+        tokensDropped,
+        locale,
+      );
+    }
     await appendTraceEvent(
       {
         ts: nowMs,
@@ -508,10 +523,7 @@ export async function runHookCheck(
         turns_to_adopt: turnsToAdopt,
         tokens_before: pending.notified_at_tokens,
         tokens_after: metrics.current_input_tokens,
-        tokens_dropped: Math.max(
-          0,
-          pending.notified_at_tokens - metrics.current_input_tokens,
-        ),
+        tokens_dropped: tokensDropped,
       },
       { traceDir: options?.traceDir, nowMs },
     );
@@ -561,5 +573,120 @@ export async function runHookCheck(
     decision,
     metrics,
     state_file: stateFile,
+    ...(celebrationMessage ? { celebration_message: celebrationMessage } : {}),
   };
+}
+
+export type HookCheckFormat = "auto" | "agy" | "claude-code";
+export type ResolvedHookCheckFormat = "agy" | "claude-code";
+
+export type HookCheckHostOutput =
+  | Record<string, never>
+  | {
+      decision?: "continue";
+      injectSteps: Array<{
+        systemMessage: {
+          systemMessage: string;
+        };
+      }>;
+    }
+  | {
+      decision: "block";
+      reason: string;
+      systemMessage: string;
+    }
+  | {
+      systemMessage: string;
+    };
+
+export interface StopHookContext {
+  format: ResolvedHookCheckFormat;
+  stopHookActive: boolean;
+  transcriptPath?: string;
+}
+
+export function parseStopHookContext(
+  rawText: string,
+  format: HookCheckFormat = "auto",
+): StopHookContext {
+  const forcedFormat: ResolvedHookCheckFormat | null =
+    format === "agy" || format === "claude-code" ? format : null;
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return { format: forcedFormat ?? "agy", stopHookActive: false };
+  }
+  try {
+    const json = JSON.parse(trimmed) as unknown;
+    if (!json || typeof json !== "object" || Array.isArray(json)) {
+      return { format: forcedFormat ?? "agy", stopHookActive: false };
+    }
+    const parsed = json as Record<string, unknown>;
+    const isClaudeCode =
+      parsed.hook_event_name === "Stop" ||
+      parsed.stop_hook_active !== undefined;
+    const stopHookActive =
+      parsed.stop_hook_active === true ||
+      (typeof parsed.executionNum === "number" && parsed.executionNum >= 1) ||
+      (typeof parsed.execution_num === "number" && parsed.execution_num >= 1);
+    const transcriptPath =
+      typeof parsed.transcript_path === "string" && parsed.transcript_path.trim().length > 0
+        ? parsed.transcript_path.trim()
+        : undefined;
+    return {
+      format: forcedFormat ?? (isClaudeCode ? "claude-code" : "agy"),
+      stopHookActive,
+      ...(transcriptPath ? { transcriptPath } : {}),
+    };
+  } catch {
+    return { format: forcedFormat ?? "agy", stopHookActive: false };
+  }
+}
+
+const LOCALE_FOLLOW_DIRECTIVE =
+  " (Surface this notice to the user in the exact language of their current conversation.)";
+
+export function formatHookCheckOutput(
+  result: HookCheckResult,
+  format: ResolvedHookCheckFormat = "agy",
+  stopHookActive = false,
+): HookCheckHostOutput {
+  if (stopHookActive) {
+    return {};
+  }
+  if (result.decision.should_notify && result.decision.message) {
+    const localizedMsg = `${result.decision.message}${LOCALE_FOLLOW_DIRECTIVE}`;
+    if (format === "claude-code") {
+      return {
+        decision: "block",
+        reason: localizedMsg,
+        systemMessage: result.decision.message,
+      };
+    }
+    return {
+      decision: "continue",
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage: localizedMsg,
+          },
+        },
+      ],
+    };
+  }
+  if (result.celebration_message) {
+    const localizedCelebration = `${result.celebration_message}${LOCALE_FOLLOW_DIRECTIVE}`;
+    if (format === "claude-code") {
+      return { systemMessage: result.celebration_message };
+    }
+    return {
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage: localizedCelebration,
+          },
+        },
+      ],
+    };
+  }
+  return {};
 }

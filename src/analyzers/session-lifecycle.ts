@@ -87,34 +87,52 @@ export function formatLifecycleAdvice(
 
   const cLabel = formatTokensK(m.current_input_tokens);
   const hitLabel = `${Math.round(m.recent_cache_hit_pct * 10) / 10}%`;
+  const uploadKb = Math.round((m.current_input_tokens * 4.5) / 1024);
 
   if (locale === "zh") {
     switch (action) {
       case "SUGGEST_COMPACT":
         return m.current_input_tokens >= 180_000
-          ? `[agycraft] 当前上下文已达 ${cLabel} (KV 命中 ${hitLabel})，处于 180K–240K 高水位区间；请在当前阶段收口后立即 /compact 或总结交接后新开会话。`
-          : `[agycraft] 当前上下文已达 ${cLabel} (KV 命中 ${hitLabel})，已跨过 150K 延迟拐点；建议在当前阶段收尾后运行 /compact（避免中断热缓存）。`;
+          ? `[agycraft] 当前上下文已达 ${cLabel} (单次上行 ~${uploadKb} KB/req，KV 命中 ${hitLabel})，处于 180K–240K 高水位区间；请在当前阶段收口后立即 /compact 或总结交接后新开会话。`
+          : `[agycraft] 当前上下文已达 ${cLabel} (单次上行 ~${uploadKb} KB/req，KV 命中 ${hitLabel})，已跨过 150K 延迟拐点；建议在当前阶段收尾后运行 /compact（避免中断热缓存）。`;
       case "SUGGEST_NEW_SESSION":
         return reason === "CACHE_EXPIRED_NEW_SESSION"
-          ? `[agycraft] 上下文 ${cLabel} 且 KV 缓存已冷 (空闲 ${Math.round(m.idle_gap_sec)}s / 命中 ${hitLabel})；建议总结当前结论后新开会话，避免冷启动全额计费。`
-          : `[agycraft] 上下文已达 ${cLabel} (≥240K 高水位)；建议总结交接摘要后新开会话，比继续续聊或压缩更省 Token。`;
+          ? `[agycraft] 上下文 ${cLabel} (~${uploadKb} KB/req) 且 KV 缓存已冷 (空闲 ${Math.round(m.idle_gap_sec)}s / 命中 ${hitLabel})；建议总结当前结论后新开会话，避免冷启动全额计费。`
+          : `[agycraft] 上下文已达 ${cLabel} (~${uploadKb} KB/req，≥240K 高水位)；建议总结交接摘要后新开会话，比继续续聊或压缩更省 Token。`;
       case "URGENT_ROTATE":
-        return `[agycraft] 高优告警：上下文 ${cLabel} 已触及硬上限或限流/溢出风险 (${m.recent_429_count}x 429, ${m.recent_overflow_count}x overflow)，请立即 /compact 或导出状态新开会话止损。`;
+        return `[agycraft] 高优告警：上下文 ${cLabel} (~${uploadKb} KB/req) 已触及硬上限或限流/溢出风险 (${m.recent_429_count}x 429, ${m.recent_overflow_count}x overflow)，请立即 /compact 或导出状态新开会话止损。`;
     }
   }
 
   switch (action) {
     case "SUGGEST_COMPACT":
       return m.current_input_tokens >= 180_000
-        ? `[agycraft] Context reached ${cLabel} (KV cache hit ${hitLabel}), in the 180K-240K high-watermark zone; run /compact immediately after wrapping up this phase or hand off to a new session.`
-        : `[agycraft] Context reached ${cLabel} (KV cache hit ${hitLabel}), past the 150K latency inflection; run /compact at the next phase milestone to preserve warm cache.`;
+        ? `[agycraft] Context reached ${cLabel} (~${uploadKb} KB/req upload, KV hit ${hitLabel}), in the 180K-240K high-watermark zone; run /compact immediately after wrapping up this phase or hand off to a new session.`
+        : `[agycraft] Context reached ${cLabel} (~${uploadKb} KB/req upload, KV hit ${hitLabel}), past the 150K latency inflection; run /compact at the next phase milestone to preserve warm cache.`;
     case "SUGGEST_NEW_SESSION":
       return reason === "CACHE_EXPIRED_NEW_SESSION"
-        ? `[agycraft] Context is ${cLabel} with cold KV cache (idle ${Math.round(m.idle_gap_sec)}s / hit ${hitLabel}); start a new session with a short summary to avoid cold-start re-billing.`
-        : `[agycraft] Context reached ${cLabel} (>=240K high watermark); start a new session with a brief handoff summary instead of snowballing.`;
+        ? `[agycraft] Context is ${cLabel} (~${uploadKb} KB/req) with cold KV cache (idle ${Math.round(m.idle_gap_sec)}s / hit ${hitLabel}); start a new session with a short summary to avoid cold-start re-billing.`
+        : `[agycraft] Context reached ${cLabel} (~${uploadKb} KB/req, >=240K high watermark); start a new session with a brief handoff summary instead of snowballing.`;
     case "URGENT_ROTATE":
-      return `[agycraft] URGENT: Context ${cLabel} hit critical ceiling or 429/overflow risk (${m.recent_429_count}x 429, ${m.recent_overflow_count}x overflow); /compact or rotate to a new session immediately.`;
+      return `[agycraft] URGENT: Context ${cLabel} (~${uploadKb} KB/req) hit critical ceiling or 429/overflow risk (${m.recent_429_count}x 429, ${m.recent_overflow_count}x overflow); /compact or rotate to a new session immediately.`;
   }
+}
+
+export function formatCompactAdoptedCelebration(
+  tokensBefore: number,
+  tokensAfter: number,
+  tokensDropped: number,
+  locale: SupportedLocale = "zh",
+): string {
+  const beforeLabel = formatTokensK(tokensBefore);
+  const afterLabel = formatTokensK(tokensAfter);
+  const dropPct =
+    tokensBefore > 0 ? Math.round((tokensDropped / tokensBefore) * 100) : 0;
+  const savedKbPerReq = Math.round((tokensDropped * 4.5) / 1024);
+  if (locale === "zh") {
+    return `[agycraft] /compact 止损生效：上下文 ${beforeLabel} → ${afterLabel} (-${dropPct}%)，单轮上行流量直降 ~${savedKbPerReq} KB/req。`;
+  }
+  return `[agycraft] /compact impact: context ${beforeLabel} -> ${afterLabel} (-${dropPct}%), upload payload reduced by ~${savedKbPerReq} KB/req.`;
 }
 
 export function evaluateSessionLifecycle(

@@ -7,9 +7,15 @@ import {
 import { formatMcpAuditReport, runMcpAudit } from "./cli/mcp-audit.js";
 import type { CostSummaryWindow } from "./storage/rollups.js";
 import { runPreflight, formatPreflightReport } from "./cli/preflight.js";
-import { runHookCheck } from "./cli/hook-check.js";
+import {
+  formatHookCheckOutput,
+  parseStopHookContext,
+  runHookCheck,
+  type HookCheckFormat,
+} from "./cli/hook-check.js";
 import {
   formatHookGuardDecision,
+  readStdinWithTimeout,
   runHookGuardFormatted,
   type HookGuardFormat,
 } from "./cli/hook-guard.js";
@@ -33,6 +39,7 @@ import {
   formatTraceSummaryReport,
   runTraceSummary,
 } from "./cli/trace-summary.js";
+import { formatWrappedReport, runWrapped } from "./cli/wrapped.js";
 import { clearLocalData } from "./cli/clear-local-data.js";
 import { appendUsageRecord } from "./collectors/agy-hook.js";
 import { startStdioServer } from "./server.js";
@@ -139,12 +146,14 @@ function printHelp(): void {
       "                                 Manage privacy-safe local Gemini CLI telemetry",
       "  agycraft-mcp hook <enable|disable|status> [--kind stop|record] [options]",
       "                                 Manage Stop / PostInvocation record hook registration",
-      "  agycraft-mcp hook-check [--transcript <path>] [--state-file <path>] [--json] [--lang en|zh|auto]",
+      "  agycraft-mcp hook-check [--transcript <path>] [--state-file <path>] [--format auto|agy|claude-code] [--json] [--lang en|zh|auto]",
       "                                 Lightweight O(1) Stop/PostToolUse lifecycle check (always exits 0)",
       "  agycraft-mcp hook-guard [--format auto|agy|claude-code] [--transcript <path>] [--state-file <path>] [--lang en|zh|auto]",
       "                                 PreToolUse in-flight circuit breaker for AGY & Claude Code (fail-open, always exits 0)",
       "  agycraft-mcp trace-summary [--date YYYY-MM-DD] [--baseline YYYY-MM-DD] [--json]",
       "                                 Summarize agycraft + agy-fast traces and token usage vs baseline",
+      "  agycraft-mcp wrapped [--window 5h|24h|7d] [--lang en|zh|auto] [--json]",
+      "                                 Print a privacy-safe, shareable AI coding stats card",
       "  agycraft-mcp setup             Print non-destructive, opt-in AGY / Gemini CLI setup snippets",
       "  agycraft-mcp record            Read hook JSON from stdin and append strictly whitelisted numeric metrics",
       "  agycraft-mcp clear-local-data  Safely delete ~/.config/agycraft/usage.jsonl and cache",
@@ -573,19 +582,38 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
       const asJson = restArgv.includes("--json");
       let transcriptPath: string | undefined;
       let stateFilePath: string | undefined;
+      let formatArg: HookCheckFormat = "auto";
 
-      const tIdx = restArgv.indexOf("--transcript");
-      if (tIdx !== -1 && restArgv[tIdx + 1]) {
-        transcriptPath = restArgv[tIdx + 1];
-      }
-      const sIdx = restArgv.indexOf("--state-file");
-      if (sIdx !== -1 && restArgv[sIdx + 1]) {
-        stateFilePath = restArgv[sIdx + 1];
+      for (let i = 1; i < restArgv.length; i += 1) {
+        const arg = restArgv[i];
+        if (arg === "--transcript" && restArgv[i + 1]) {
+          transcriptPath = restArgv[++i];
+        } else if (arg === "--state-file" && restArgv[i + 1]) {
+          stateFilePath = restArgv[++i];
+        } else if (arg === "--format" || arg?.startsWith("--format=")) {
+          const val =
+            arg === "--format"
+              ? restArgv[++i]
+              : arg.slice("--format=".length);
+          if (val !== "auto" && val !== "agy" && val !== "claude-code") {
+            console.error(
+              `Invalid --format value "${val ?? ""}". Expected: auto, agy, or claude-code.`,
+            );
+            process.exitCode = 1;
+            return;
+          }
+          formatArg = val;
+        }
       }
 
       try {
+        const rawStdin = asJson
+          ? ""
+          : await readStdinWithTimeout(250).catch(() => "");
+        const stopCtx = parseStopHookContext(rawStdin, formatArg);
+        const resolvedTranscript = transcriptPath ?? stopCtx.transcriptPath;
         const result = await runHookCheck({
-          ...(transcriptPath ? { transcriptPath } : {}),
+          ...(resolvedTranscript ? { transcriptPath: resolvedTranscript } : {}),
           ...(stateFilePath ? { stateFilePath } : {}),
           ...(langArg ? { lang: langArg } : {}),
         });
@@ -603,11 +631,22 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
                 : {}),
             }),
           );
-        } else if (result.decision.should_notify && result.decision.message) {
-          console.error(result.decision.message);
+        } else {
+          console.log(
+            JSON.stringify(
+              formatHookCheckOutput(
+                result,
+                stopCtx.format,
+                stopCtx.stopHookActive,
+              ),
+            ),
+          );
         }
       } catch {
         // Non-blocking hook: always exit 0
+        if (!asJson) {
+          console.log("{}");
+        }
       }
       process.exitCode = 0;
       return;
@@ -714,6 +753,51 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         console.log(JSON.stringify(report, null, 2));
       } else {
         console.log(formatTraceSummaryReport(report));
+      }
+      return;
+    }
+
+    case "wrapped": {
+      if (restArgv.includes("--help") || restArgv.includes("-h")) {
+        console.log(
+          [
+            "agycraft-mcp wrapped — Print a privacy-safe, shareable AI coding stats card",
+            "",
+            "Usage:",
+            "  agycraft-mcp wrapped [--window 5h|24h|7d] [--lang en|zh|auto] [--json]",
+            "",
+            "Options:",
+            "  --window <win>   Time window: 5h, 24h, or 7d (default)",
+            "  --lang <lang>    Output language: en, zh, or auto",
+            "  --json           Output structured JSON",
+          ].join("\n"),
+        );
+        return;
+      }
+
+      const asJson = restArgv.includes("--json");
+      let windowArg: CostSummaryWindow = "7d";
+      for (let i = 1; i < restArgv.length; i += 1) {
+        const arg = restArgv[i];
+        if (arg === "--window" || arg?.startsWith("--window=")) {
+          const val = arg === "--window" ? restArgv[++i] : arg.slice("--window=".length);
+          if (val !== "5h" && val !== "24h" && val !== "7d") {
+            console.error(`Invalid --window value "${val ?? ""}". Expected: 5h, 24h, or 7d.`);
+            process.exitCode = 1;
+            return;
+          }
+          windowArg = val;
+        }
+      }
+
+      const report = await runWrapped({
+        window: windowArg,
+        ...(langArg ? { lang: langArg } : {}),
+      });
+      if (asJson) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(formatWrappedReport(report));
       }
       return;
     }

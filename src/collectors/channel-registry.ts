@@ -62,23 +62,48 @@ export class ChannelRegistry {
         : [];
     this.channels = rawChannels.map((def) => {
       const aliases = Array.isArray(def.aliases) ? def.aliases : [];
+      const idLower = def.channel_id.toLowerCase();
+      const logValues = new Set(
+        (def.detection?.log_auth_method_values ?? []).map((v) => v.trim().toLowerCase()),
+      );
+      const settingsPatterns = (def.detection?.settings_auth_type_patterns ?? []).map((v) =>
+        v.trim().toLowerCase(),
+      );
+      const agyKeys = [...(def.detection?.agy_settings_keys ?? [])];
+
+      if (idLower === "google_oauth") {
+        logValues.add("consumer");
+        if (!settingsPatterns.includes("oauth")) {
+          settingsPatterns.push("oauth");
+        }
+      } else if (idLower === "gcp_adc" || idLower === "gcp_vertex_adc") {
+        logValues.add("gcp");
+        if (!agyKeys.includes("gcp")) {
+          agyKeys.push("gcp");
+        }
+      }
+
+      const resolvedLegacyId =
+        def.legacy_id ??
+        (idLower === "gcp_vertex_adc"
+          ? "gcp_adc"
+          : idLower === "gemini_api_key"
+            ? "api_key"
+            : undefined);
+
       const compiled: CompiledAuthChannel = {
         definition: def,
         channelId: def.channel_id,
-        legacyId: def.legacy_id,
+        legacyId: resolvedLegacyId,
         aliases,
         endpointRegexes: compileRegexList(def.detection?.endpoint_regexes),
-        logAuthMethodValues: new Set(
-          (def.detection?.log_auth_method_values ?? []).map((v) => v.trim().toLowerCase()),
-        ),
-        settingsAuthTypePatterns: (def.detection?.settings_auth_type_patterns ?? []).map((v) =>
-          v.trim().toLowerCase(),
-        ),
+        logAuthMethodValues: logValues,
+        settingsAuthTypePatterns: settingsPatterns,
         envPresenceKeys: def.detection?.env_presence_keys ?? [],
         envTrueOnlyKeys: new Set(def.detection?.env_true_only_keys ?? []),
         envConflictKeys: def.detection?.env_conflict_keys ?? [],
         localConfigFiles: def.detection?.local_config_files ?? [],
-        agySettingsKeys: def.detection?.agy_settings_keys ?? [],
+        agySettingsKeys: agyKeys,
         errorSignatureRegexes: compileRegexList(def.error_signature_regexes),
       };
 

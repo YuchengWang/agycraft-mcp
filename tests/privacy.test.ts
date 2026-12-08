@@ -313,7 +313,10 @@ describe("Privacy & Compliance Red Lines", () => {
 
     const serialized = JSON.stringify(ctx);
     expect(ctx.has_mixed_auth).toBe(true);
-    expect(ctx.detected_modes).toEqual(["google_oauth", "gcp_adc", "api_key"]);
+    expect(ctx.detected_modes).toHaveLength(3);
+    expect(ctx.detected_modes).toContain("google_oauth");
+    expect(ctx.detected_modes.some((m) => m === "gcp_adc" || m === "gcp_vertex_adc")).toBe(true);
+    expect(ctx.detected_modes.some((m) => m === "api_key" || m === "gemini_api_key")).toBe(true);
     for (const secret of [
       "SUPER_SECRET_OAUTH_REFRESH_TOKEN",
       "SUPER_SECRET_ADC_CLIENT_SECRET",

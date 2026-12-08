@@ -5,6 +5,25 @@ All notable changes to `agycraft-mcp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.3] - 2026-12-09
+
+### Added
+
+- **`wrapped` CLI Subcommand (`src/cli/wrapped.ts`, `src/index.ts`)**: Added `agycraft-mcp wrapped [--window 5h|24h|7d] [--lang en|zh|auto] [--json]` to print a 100% local, privacy-safe shareable stats card summarizing total tokens, KV cache savings, guardrail blocks, `/compact` drops, and top model.
+- **Shareable Receipt Cards (`src/cli/trace-summary.ts`, `src/cli/mcp-audit.ts`)**: Appended compact `Daily Receipt` and `MCP Diet Receipt` snapshot cards to `trace-summary` and `mcp-audit` outputs.
+- **Instant `/compact` Adoption Feedback (`src/cli/hook-check.ts`, `src/analyzers/session-lifecycle.ts`)**: Added `formatCompactAdoptedCelebration` to surface token/bandwidth drop wins when `compact_adopted` drops `>= 20K` tokens.
+- **MCP `headline` & `localization_hint` (`src/server.ts`)**: Added a concise `headline` summary and `localization_hint` to `analyze_token_usage` output so host agents present metrics in the user's active conversation language.
+
+### Changed
+
+- **Host-Compatible `hook-check` JSON Output (`src/cli/hook-check.ts`, `src/index.ts`)**: Replaced silent `stderr` output with host-standard JSON (`injectSteps` + `decision: "continue"` for Antigravity protojson, `decision: "block"` + `systemMessage` for Claude Code, `{}` when suppressed/loop-guarded) plus `--format auto|agy|claude-code` and a universal conversation-language directive.
+- **Bandwidth Impact in Lifecycle Advice (`src/analyzers/session-lifecycle.ts`)**: Included estimated per-request HTTP upload payload (`~KB/req`) in `SUGGEST_COMPACT`, `SUGGEST_NEW_SESSION`, and `URGENT_ROTATE` notices.
+- **Test Coverage**: Expanded test suite to **19/19** test files and **179/179** passing tests (`tests/wrapped.test.ts`).
+
+### Fixed
+
+- **Upstream `channels.json` Snapshot Compatibility (`src/collectors/channel-registry.ts`, `tests/channels-v2.test.ts`, `tests/privacy.test.ts`, `tests/collectors.test.ts`)**: Added `legacy_id` (`gcp_vertex_adc` → `gcp_adc`, `gemini_api_key` → `api_key`), `gcp` settings key, and `consumer`/`gcp` log-method fallbacks in `ChannelRegistry`, and updated tests to support both `channels` and `auth_channels` schemas from `modelcraft-data`.
+
 ## [0.4.2] - 2026-12-08
 
 ### Added

@@ -441,5 +441,15 @@ export function formatTraceSummaryReport(report: TraceSummaryReport): string {
     );
   }
 
+  const totalBlocks = cur.subagent_guard_blocks + cur.agy_fast_blocks;
+  lines.push(
+    "",
+    `╭─ agycraft-mcp Daily Receipt (${report.date} · 100% local) ──────────────`,
+    `│ Requests: ${cur.usage_requests.toLocaleString()} | Tokens: ${formatTokensHuman(cur.total_input_tokens)} | Avg: ${formatTokensHuman(cur.avg_input_tokens)}/req | KV Hit: ${cur.cache_hit_rate_pct}%`,
+    `│ Guardrails: ${totalBlocks} blocks (${cur.subagent_guard_blocks} subagent, ${cur.agy_fast_blocks} agy-fast) | Upload: ${cur.est_http_upload_mb} MB`,
+    "│ Share your stats: npx -y agycraft-mcp@latest wrapped",
+    "╰───────────────────────────────────────────────────────────────────────",
+  );
+
   return lines.join("\n");
 }
