@@ -28,11 +28,13 @@ agycraft doctor — Offline Preflight & Cost Audit (Zero Data Upload)
 
 ## Why agycraft-mcp?
 
-- **Preflight, Rules & MCP Hygiene (`audit_environment`, `doctor`, `mcp-audit`, `preflight`)**: Catch broken configs, dead local MCP entrypoints, bloated global/project rules (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/*.mdc`, `SKILL.md` frontmatter), and heavy MCP schemas across **AGY, Claude Code, Codex, and Cursor** *before* your session stalls — without proxying or spawning any MCP server.
-- **In-Flight `PreToolUse` Circuit Breaker (`hook-guard`)**: Real-time Fail-Open watchdog for **AGY** and **Claude Code** (`--format auto|agy|claude-code`) that breaks consecutive polling loops (`>=3`), `sleep`/missing-timeout shell calls, consecutive tail tool errors, and `>=200K` subagent / `>=400K` main-session token spikes.
-- **Multi-Platform Token, Rollup & Subagent Audit (`analyze_token_usage`)**: Track `5h`–`all` consumption across **AGY, Claude Code, Codex CLI, and Gemini CLI** (`product: "all"`), with `parent` vs subagent attribution (`by_session_kind`), KV cache audit, and shadow USD cost estimates.
-- **Quota-Saving Prescriptions (`get_saving_recommendations`)**: Detect long-session snowballs, runaway polling loops, heavy-model mismatches, and missing `.geminiignore` exclusions — returning `behavior_summary` and `executive_summary` in one call.
-- **Error Attribution & Model Guidance (`diagnose_error`, `lookup_model_guide`, `get_ecosystem_status`)**: Diagnose 429/403/503/MCP/SSL and 4 GCP/Vertex AI fault rules with copyable fix commands, deprecation alerts, and mixed-auth quota countdowns.
+- **Preflight, Rules & MCP Hygiene**: Catch broken configs, dead local MCP entrypoints, bloated rules (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/*.mdc`), and heavy schemas across **AGY, Claude Code, Codex, and Cursor** *before* your session stalls — without proxying or spawning any server.
+- **In-Flight `PreToolUse` Circuit Breaker**: Real-time Fail-Open watchdog for **AGY** and **Claude Code** that halts consecutive polling loops (`>=3`), `sleep`/missing-timeout calls, consecutive tail errors, and `>=200K` subagent / `>=400K` main-session token spikes.
+- **Multi-Platform Token & Subagent Audit**: Track `5h`–`all` consumption across **AGY, Claude Code, Codex CLI, and Gemini CLI**, with `parent` vs subagent attribution (`by_session_kind`), KV cache audit, and shadow USD cost estimates.
+- **Quota-Saving Prescriptions**: Detect long-session snowballs, runaway loops, heavy-model mismatches, and missing `.geminiignore` exclusions — returning `behavior_summary` and `executive_summary` in one call.
+- **Error Attribution & Model Guidance**: Diagnose `429`/`403`/`503`/MCP/SSL and GCP/Vertex AI faults with copyable fix commands, deprecation alerts, and mixed-auth quota countdowns.
+
+![Closed-Loop Guardrail Architecture & Live /compact Impact](assets/context-traffic-benchmark-v042.jpg)
 
 ## Supported Platforms & Capabilities
 
@@ -82,6 +84,22 @@ agycraft doctor — Offline Preflight & Cost Audit (Zero Data Upload)
 npx -y agycraft-mcp@latest doctor
 agy mcp add agycraft npx -y agycraft-mcp@latest
 ```
+
+<details>
+<summary>Standard MCP JSON config (Claude Code / Cursor / VS Code / Gemini CLI / Antigravity)</summary>
+
+```json
+{
+  "mcpServers": {
+    "agycraft": {
+      "command": "npx",
+      "args": ["-y", "agycraft-mcp@latest"]
+    }
+  }
+}
+```
+
+</details>
 
 For full installation options, Gemini CLI / JSON config (`mcp_config.json` / `settings.json`), telemetry hooks, and sandbox isolation (`AGYCRAFT_CONFIG_DIR` / `AGYCRAFT_BRAIN_DIR`), see **[setup.md](setup.md)**.
 
@@ -136,8 +154,6 @@ Special thanks to **Dr. Jessica Rudd** — Google Developer Expert (GDE) in GenA
 | `current_input_tokens` | 220,816 (`196` turns) | **23,373** | **-89.4%** |
 | Estimated HTTP Upload (`est_http_upload_bytes`) | ~970.4 KB/req | **~102.7 KB/req** | **-868 KB/req** |
 | KV Cache Hit Rate (`recent_cache_hit_pct`) | 98.8% | 63.6% → **89.6%–90.0%** | Stabilized in 1 turn |
-
-![Closed-Loop Guardrail Architecture & Live /compact Impact](assets/context-traffic-benchmark-v042.jpg)
 
 ## Part of the ModelCraft 4-Layer Agent Stack
 
