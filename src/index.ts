@@ -29,6 +29,10 @@ import {
   runTelemetryStatus,
 } from "./cli/telemetry-manage.js";
 import { buildSetupInstructions } from "./cli/setup.js";
+import {
+  formatTraceSummaryReport,
+  runTraceSummary,
+} from "./cli/trace-summary.js";
 import { clearLocalData } from "./cli/clear-local-data.js";
 import { appendUsageRecord } from "./collectors/agy-hook.js";
 import { startStdioServer } from "./server.js";
@@ -139,6 +143,8 @@ function printHelp(): void {
       "                                 Lightweight O(1) Stop/PostToolUse lifecycle check (always exits 0)",
       "  agycraft-mcp hook-guard [--format auto|agy|claude-code] [--transcript <path>] [--state-file <path>] [--lang en|zh|auto]",
       "                                 PreToolUse in-flight circuit breaker for AGY & Claude Code (fail-open, always exits 0)",
+      "  agycraft-mcp trace-summary [--date YYYY-MM-DD] [--baseline YYYY-MM-DD] [--json]",
+      "                                 Summarize agycraft + agy-fast traces and token usage vs baseline",
       "  agycraft-mcp setup             Print non-destructive, opt-in AGY / Gemini CLI setup snippets",
       "  agycraft-mcp record            Read hook JSON from stdin and append strictly whitelisted numeric metrics",
       "  agycraft-mcp clear-local-data  Safely delete ~/.config/agycraft/usage.jsonl and cache",
@@ -653,6 +659,62 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         );
       }
       process.exitCode = 0;
+      return;
+    }
+
+    case "trace-summary": {
+      if (restArgv.includes("--help") || restArgv.includes("-h")) {
+        console.log(
+          [
+            "agycraft-mcp trace-summary — Compare daily traces & token usage against baseline",
+            "",
+            "Usage:",
+            "  agycraft-mcp trace-summary [--date YYYY-MM-DD] [--baseline YYYY-MM-DD] [--json]",
+            "",
+            "Options:",
+            "  --date <YYYY-MM-DD>      Target date in Asia/Shanghai (default: today)",
+            "  --baseline <YYYY-MM-DD>  Baseline date in Asia/Shanghai (default: previous day)",
+            "  --json                   Output structured JSON",
+          ].join("\n"),
+        );
+        return;
+      }
+
+      const asJson = restArgv.includes("--json");
+      let dateArg: string | undefined;
+      let baselineArg: string | undefined;
+
+      for (let i = 1; i < restArgv.length; i += 1) {
+        const arg = restArgv[i];
+        if (arg === "--date" || arg?.startsWith("--date=")) {
+          const val = arg === "--date" ? restArgv[++i] : arg.slice("--date=".length);
+          if (!val) {
+            console.error("Missing value for --date.");
+            process.exitCode = 1;
+            return;
+          }
+          dateArg = val;
+        } else if (arg === "--baseline" || arg?.startsWith("--baseline=")) {
+          const val =
+            arg === "--baseline" ? restArgv[++i] : arg.slice("--baseline=".length);
+          if (!val) {
+            console.error("Missing value for --baseline.");
+            process.exitCode = 1;
+            return;
+          }
+          baselineArg = val;
+        }
+      }
+
+      const report = await runTraceSummary({
+        ...(dateArg ? { date: dateArg } : {}),
+        ...(baselineArg ? { baseline: baselineArg } : {}),
+      });
+      if (asJson) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(formatTraceSummaryReport(report));
+      }
       return;
     }
 

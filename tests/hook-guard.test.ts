@@ -654,4 +654,51 @@ describe("hook-guard PreToolUse circuit breaker", () => {
       console.error = origErr;
     }
   });
+
+  it("warns subagents at >=150K (SUBAGENT_BUDGET_WARN) and logs hook_guard traces", async () => {
+    const sub165Path = join(tempDir, "sub_165k.jsonl");
+    const traceDir = join(tempDir, "traces");
+    await writeFile(
+      sub165Path,
+      JSON.stringify({
+        role: "assistant",
+        usage: { input_tokens: 15_000, cache_read_tokens: 150_000, output_tokens: 250 },
+      }),
+      "utf8",
+    );
+
+    const warnDecision = await runHookGuard({
+      stateFilePath,
+      transcriptPath: sub165Path,
+      traceDir,
+      nowMs,
+      lang: "en",
+      stdinText: JSON.stringify({
+        session_id: "sub-165",
+        toolCall: { name: "read_file", args: { Path: "a.ts" } },
+      }),
+    });
+    expect(warnDecision.decision).toBe("force_ask");
+    if (warnDecision.decision === "force_ask") {
+      expect(warnDecision.reason).toContain("SUBAGENT_BUDGET_WARN");
+    }
+
+    const { formatShanghaiDate } = await import("../src/utils/trace-logger.js");
+    const traceFile = join(traceDir, `${formatShanghaiDate(nowMs)}.jsonl`);
+    const rows = (await readFile(traceFile, "utf8"))
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      stage: "hook_guard",
+      is_interactive: false,
+      current_input_tokens: 165_000,
+      reason_code: "SUBAGENT_BUDGET_WARN",
+      should_notify: true,
+      guard_decision: "force_ask",
+    });
+    expect(rows[0]?.est_http_upload_bytes).toBeGreaterThan(0);
+    expect(rows[0]?.est_http_download_bytes).toBe(1000);
+  });
 });

@@ -1,4 +1,5 @@
 import { getUsageLogPath } from "../paths.js";
+import { resolveLocalRunnerPrefix } from "./hook-manage.js";
 
 /**
  * Generates non-destructive, opt-in setup instructions & snippets for
@@ -6,6 +7,7 @@ import { getUsageLogPath } from "../paths.js";
  */
 export function buildSetupInstructions(): string {
   const usagePath = getUsageLogPath();
+  const hookRunner = resolveLocalRunnerPrefix() ?? "npx -y agycraft-mcp@latest";
   return [
     "agycraft-mcp setup (non-destructive, opt-in instructions)",
     "================================================================",
@@ -72,7 +74,7 @@ export function buildSetupInstructions(): string {
               hooks: [
                 {
                   type: "command",
-                  command: "npx -y agycraft-mcp@latest hook-guard --lang auto",
+                  command: `${hookRunner} hook-guard --lang auto`,
                   timeout: 3000,
                 },
               ],
@@ -84,7 +86,7 @@ export function buildSetupInstructions(): string {
               hooks: [
                 {
                   type: "command",
-                  command: "npx -y agycraft-mcp@latest record",
+                  command: `${hookRunner} record`,
                   timeout: 3000,
                 },
               ],
@@ -96,7 +98,7 @@ export function buildSetupInstructions(): string {
               hooks: [
                 {
                   type: "command",
-                  command: "npx -y agycraft-mcp@latest hook-check --lang auto",
+                  command: `${hookRunner} hook-check --lang auto`,
                   timeout: 3000,
                 },
               ],
@@ -127,8 +129,7 @@ export function buildSetupInstructions(): string {
               hooks: [
                 {
                   type: "command",
-                  command:
-                    "npx -y agycraft-mcp@latest hook-guard --format claude-code --lang auto",
+                  command: `${hookRunner} hook-guard --format claude-code --lang auto`,
                   timeout: 3000,
                 },
               ],

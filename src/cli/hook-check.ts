@@ -5,11 +5,13 @@ import { dirname, join } from "node:path";
 import {
   evaluateSessionLifecycle,
   type AlertCooldownState,
+  type LifecycleAction,
   type SessionLifecycleDecision,
   type SessionLifecycleMetrics,
 } from "../analyzers/session-lifecycle.js";
 import { resolveLocale, type SupportedLocale } from "../i18n.js";
 import { getAgyBrainDir, getCacheDir } from "../paths.js";
+import { appendTraceEvent } from "../utils/trace-logger.js";
 
 const DEFAULT_TAIL_BYTES = 32 * 1024;
 const HEAD_PROBE_BYTES = 4 * 1024;
@@ -20,6 +22,7 @@ export interface HookCheckOptions {
   transcriptPath?: string;
   brainDir?: string | null;
   stateFilePath?: string;
+  traceDir?: string;
   tailBytes?: number;
   nowMs?: number;
   lang?: string;
@@ -32,8 +35,20 @@ export interface HookCheckResult {
   state_file: string;
 }
 
+export interface PendingAdvice {
+  action: LifecycleAction;
+  notified_at_turn: number;
+  notified_at_tokens: number;
+  notified_at_ms: number;
+  turns_elapsed?: number;
+}
+
+export interface PersistedSessionState extends AlertCooldownState {
+  pending_advice?: PendingAdvice;
+}
+
 interface PersistedAdviceState {
-  sessions: Record<string, AlertCooldownState>;
+  sessions: Record<string, PersistedSessionState>;
 }
 
 function firstNonNegInt(...vals: unknown[]): number {
@@ -66,6 +81,59 @@ function inferModelContextLimit(model: string | null): number {
     return 1_000_000;
   }
   return 512_000;
+}
+
+function estimateImageBytesInRecord(parsed: Record<string, unknown>): number {
+  let bytes = 0;
+  const scanBlocks = (raw: unknown) => {
+    if (!Array.isArray(raw)) {
+      return;
+    }
+    for (const item of raw) {
+      if (!item || typeof item !== "object") {
+        continue;
+      }
+      const b = item as Record<string, unknown>;
+      const typeStr = typeof b.type === "string" ? b.type.toLowerCase() : "";
+      if (typeStr === "image" || typeStr === "image_url") {
+        const src =
+          b.source && typeof b.source === "object"
+            ? (b.source as Record<string, unknown>)
+            : null;
+        const imgUrl =
+          b.image_url && typeof b.image_url === "object"
+            ? (b.image_url as Record<string, unknown>)
+            : null;
+        if (src && typeof src.data === "string") {
+          bytes += src.data.length;
+        } else if (imgUrl && typeof imgUrl.url === "string" && imgUrl.url.startsWith("data:image/")) {
+          bytes += imgUrl.url.length;
+        } else {
+          bytes += 100_000;
+        }
+      } else {
+        const inline =
+          (b.inlineData && typeof b.inlineData === "object"
+            ? (b.inlineData as Record<string, unknown>)
+            : null) ??
+          (b.inline_data && typeof b.inline_data === "object"
+            ? (b.inline_data as Record<string, unknown>)
+            : null);
+        if (inline && typeof inline.data === "string") {
+          bytes += inline.data.length;
+        }
+      }
+    }
+  };
+
+  scanBlocks(parsed.content);
+  scanBlocks(parsed.parts);
+  if (parsed.message && typeof parsed.message === "object") {
+    const msg = parsed.message as Record<string, unknown>;
+    scanBlocks(msg.content);
+    scanBlocks(msg.parts);
+  }
+  return bytes;
 }
 
 function isUserLine(parsed: Record<string, unknown>): boolean {
@@ -177,6 +245,8 @@ export async function extractTranscriptTailLifecycleMetrics(
     let hasRecentCompact = false;
     let lastEventTsMs: number | null = null;
     let latestModel: string | null = null;
+    let latestOutputTokens = 0;
+    let estimatedImageBytes = 0;
     let recent429Count = 0;
     let recentOverflowCount = 0;
 
@@ -243,6 +313,15 @@ export async function extractTranscriptTailLifecycleMetrics(
         usageObj.cache_read_tokens,
         usageObj.cached_content_token_count,
       );
+      const outputTokens = firstNonNegInt(
+        parsed.output_tokens,
+        usageObj.output_tokens,
+        usageObj.completion_tokens,
+      );
+      if (outputTokens > 0) {
+        latestOutputTokens = outputTokens;
+      }
+      estimatedImageBytes += estimateImageBytesInRecord(parsed);
       const totalInput = inputTokens + cacheReadTokens;
       if (totalInput > 0) {
         tokenEvents.push({ totalInput, cacheRead: cacheReadTokens });
@@ -323,6 +402,9 @@ export async function extractTranscriptTailLifecycleMetrics(
       model_context_limit: inferModelContextLimit(latestModel),
       ...(hasRecentCompact ? { has_recent_compact: true } : {}),
       ...(prevTokens !== undefined ? { previous_input_tokens: prevTokens } : {}),
+      ...(latestModel ? { model: latestModel } : {}),
+      ...(latestOutputTokens > 0 ? { latest_output_tokens: latestOutputTokens } : {}),
+      ...(estimatedImageBytes > 0 ? { estimated_image_bytes: estimatedImageBytes } : {}),
     };
   } catch {
     return null;
@@ -408,8 +490,71 @@ export async function runHookCheck(
     locale,
   });
 
-  state.sessions[metrics.session_hash] = nextState;
+  const nextPersisted: PersistedSessionState = { ...nextState };
+  if (decision.reset_applied && prevState?.pending_advice) {
+    const pending = prevState.pending_advice;
+    const turnsToAdopt =
+      typeof pending.turns_elapsed === "number"
+        ? pending.turns_elapsed + 1
+        : Math.max(0, metrics.planner_turns_since_compact - pending.notified_at_turn);
+    await appendTraceEvent(
+      {
+        ts: nowMs,
+        stage: "lifecycle_outcome",
+        session_hash: metrics.session_hash,
+        is_interactive: metrics.is_interactive,
+        outcome: "compact_adopted",
+        advised_action: pending.action,
+        turns_to_adopt: turnsToAdopt,
+        tokens_before: pending.notified_at_tokens,
+        tokens_after: metrics.current_input_tokens,
+        tokens_dropped: Math.max(
+          0,
+          pending.notified_at_tokens - metrics.current_input_tokens,
+        ),
+      },
+      { traceDir: options?.traceDir, nowMs },
+    );
+  } else if (prevState?.pending_advice) {
+    nextPersisted.pending_advice = {
+      ...prevState.pending_advice,
+      turns_elapsed: (prevState.pending_advice.turns_elapsed ?? 0) + 1,
+    };
+  } else if (decision.should_notify && decision.action !== "HOLD_CACHE") {
+    nextPersisted.pending_advice = {
+      action: decision.action,
+      notified_at_turn: metrics.planner_turns_since_compact,
+      notified_at_tokens: metrics.current_input_tokens,
+      notified_at_ms: nowMs,
+      turns_elapsed: 0,
+    };
+  }
+
+  state.sessions[metrics.session_hash] = nextPersisted;
   await saveAdviceState(stateFile, state);
+
+  const estHttpUploadBytes = Math.round(
+    metrics.current_input_tokens * 4.5 + (metrics.estimated_image_bytes ?? 0),
+  );
+  const estHttpDownloadBytes = Math.round((metrics.latest_output_tokens ?? 0) * 4);
+  await appendTraceEvent(
+    {
+      ts: nowMs,
+      stage: "hook_check",
+      session_hash: metrics.session_hash,
+      is_interactive: metrics.is_interactive,
+      ...(metrics.model ? { model: metrics.model } : {}),
+      current_input_tokens: metrics.current_input_tokens,
+      recent_cache_hit_pct: metrics.recent_cache_hit_pct,
+      planner_turns_since_compact: metrics.planner_turns_since_compact,
+      action: decision.action,
+      reason_code: decision.reason_code,
+      should_notify: decision.should_notify,
+      est_http_upload_bytes: estHttpUploadBytes,
+      est_http_download_bytes: estHttpDownloadBytes,
+    },
+    { traceDir: options?.traceDir, nowMs },
+  );
 
   return {
     transcript_found: true,

@@ -96,6 +96,7 @@ For full installation options, Gemini CLI / JSON config (`mcp_config.json` / `se
 | `agycraft-mcp doctor --cost [--window 5h\|24h\|7d\|30d\|all] [--json]` | Inspect readonly cost breakdown by Canonical Model × Auth Mode (`Shadow Cost` vs `Estimated GCP / API Spend`) |
 | `agycraft-mcp preflight [--json]` | Live cloud status guard against `status.json`; exits `1` on degraded/incident/429/503/timeout |
 | `agycraft-mcp setup` | Print opt-in AGY / Claude Code `PreToolUse` Hook, Codex MCP, Gemini CLI OTel (`logPrompts: false`), & sandbox snippets |
+| `agycraft-mcp trace-summary [--date YYYY-MM-DD] [--baseline YYYY-MM-DD] [--json]` | Compare daily token usage, KV cache hit rate, `/compact` adoption, & estimated HTTP upload traffic against a baseline day |
 | `agycraft-mcp record` | Append whitelisted numeric hook payload from stdin to local JSONL |
 | `agycraft-mcp clear-local-data` | Delete `~/.config/agycraft/usage.jsonl`, `.salt`, `cache/`, and `rollups/` |
 
@@ -127,6 +128,16 @@ Special thanks to **Dr. Jessica Rudd** — Google Developer Expert (GDE) in GenA
 | Detection Latency (`get_saving_recommendations`) | — | **2.86 ms** | Sub-3 ms overhead |
 
 **Case Study (`v0.3.1`)**: [*I Audited 391 Million Agent Tokens in 24 Hours — Here Is Why Mechanical `/compact` Was Burning My Quota*](https://dev.to/yucheng_wang_bbd49a825d14/i-audited-391-million-agent-tokens-in-24-hours-here-is-why-mechanical-compact-was-burning-my-19ca) (DEV Community)
+
+**Case Study (`v0.4.2`)**: [*Why Your AI Coding Agent Burns 1 GB of Upload Traffic a Day — And How We Cut Context Bloat by 89%*](https://dev.to/yucheng_wang_bbd49a825d14/why-your-ai-coding-agent-burns-1-gb-of-upload-traffic-a-day-and-how-we-cut-context-bloat-by-89-59e4) (DEV Community)
+
+| Metric (`v0.4.2` Live `/compact` Trace) | Before `/compact` (Peak) | After `/compact` (Next Turn) | Impact |
+| :--- | ---: | ---: | :--- |
+| `current_input_tokens` | 220,816 (`196` turns) | **23,373** | **-89.4%** |
+| Estimated HTTP Upload (`est_http_upload_bytes`) | ~970.4 KB/req | **~102.7 KB/req** | **-868 KB/req** |
+| KV Cache Hit Rate (`recent_cache_hit_pct`) | 98.8% | 63.6% → **89.6%–90.0%** | Stabilized in 1 turn |
+
+![Closed-Loop Guardrail Architecture & Live /compact Impact](assets/context-traffic-benchmark-v042.jpg)
 
 ## Part of the ModelCraft 4-Layer Agent Stack
 

@@ -35,7 +35,9 @@ export interface SavingRecommendation {
     | "subagent_model_downgrade_opportunity"
     | "subagent_model_routing_mismatch"
     | "sonar_background_spend_spike"
-    | "subagent_context_bloat";
+    | "subagent_context_bloat"
+    | "large_tool_payload_bloat"
+    | "multimodal_history_bloat";
   title: string;
   evidence: string;
   action: string;
@@ -490,6 +492,70 @@ export function analyzeAntipatterns(
           pollingWastePct >= 1 ? `${Math.round(pollingWastePct)}%` : "10–25%",
         estimated_wasted_usd: roundedWastedUsd,
         polling_wasted_tokens: pollingWastedTokens,
+      });
+    }
+
+    // 4d. Large single-step tool payload bloat (>= 20KB)
+    const largePayloadCount = options.transcriptMeta.large_tool_payload_count ?? 0;
+    const largePayloadBytes = options.transcriptMeta.large_tool_payload_bytes ?? 0;
+    const largePayloadAmplified =
+      options.transcriptMeta.large_tool_payload_amplified_bytes ?? largePayloadBytes;
+    if (
+      largePayloadCount >= 1 &&
+      largePayloadBytes >= 20_480 &&
+      (largePayloadCount >= 2 || largePayloadAmplified > largePayloadBytes)
+    ) {
+      const amplifiedTotal = Math.max(largePayloadBytes, largePayloadAmplified);
+      const rawKb = Math.round(largePayloadBytes / 1024);
+      const amplifiedMb = (amplifiedTotal / (1024 * 1024)).toFixed(2);
+      recs.push({
+        id: "large_tool_payload_bloat",
+        severity: amplifiedTotal >= 500_000 ? "high" : "medium",
+        category: "large_tool_payload_bloat",
+        title:
+          locale === "zh"
+            ? `单步超大工具输出膨胀（${largePayloadCount} 次 >=20KB，累计放大 ~${amplifiedMb} MB）`
+            : `Large tool payload bloat (${largePayloadCount} payload(s) >=20KB, ~${amplifiedMb} MB amplified upload)`,
+        evidence:
+          locale === "zh"
+            ? `会话中出现 ${largePayloadCount} 次单次 >=20KB 的工具输出（原始累计 ${rawKb} KB），随后续对话轮次重复上传，累计产生约 ${amplifiedMb} MB 上行载荷。`
+            : `Transcript recorded ${largePayloadCount} tool output(s) >=20KB (${rawKb} KB raw), re-uploaded across subsequent turns (~${amplifiedMb} MB amplified HTTP upload).`,
+        action:
+          locale === "zh"
+            ? "严禁一次性全量读取大日志/大文件；改用 quick_outline + StartLine/EndLine 分段读取或 run_command (rg/tail) 过滤，大输出后尽快在阶段收口时 /compact。"
+            : "Avoid full-file/log reads; use quick_outline + StartLine/EndLine ranges or filter via rg/tail, and /compact at the next phase milestone.",
+        estimated_savings_pct: "20–45% upload traffic",
+      });
+    }
+
+    // 4e. Multimodal / image history bloat
+    const imageBlockCount = options.transcriptMeta.image_block_count ?? 0;
+    const estimatedImageBytes = options.transcriptMeta.estimated_image_bytes ?? 0;
+    const imageAmplified =
+      options.transcriptMeta.image_amplified_bytes ?? estimatedImageBytes;
+    if (
+      imageBlockCount >= 3 &&
+      (options.transcriptMeta.assistant_turns >= 10 || imageAmplified >= 500_000)
+    ) {
+      const imgMb = (Math.max(estimatedImageBytes, imageAmplified) / (1024 * 1024)).toFixed(2);
+      recs.push({
+        id: "multimodal_history_bloat",
+        severity:
+          imageBlockCount >= 5 || imageAmplified >= 2_000_000 ? "high" : "medium",
+        category: "multimodal_history_bloat",
+        title:
+          locale === "zh"
+            ? `多模态/图片历史膨胀（${imageBlockCount} 张图，累计重复上传 ~${imgMb} MB）`
+            : `Multimodal image history bloat (${imageBlockCount} image(s), ~${imgMb} MB amplified upload)`,
+        evidence:
+          locale === "zh"
+            ? `会话历史保留了 ${imageBlockCount} 个图片/截图块（估算原始 ${Math.round(estimatedImageBytes / 1024)} KB），随多轮对话重复上传造成约 ${imgMb} MB 上行流量。`
+            : `Session retained ${imageBlockCount} image/screenshot block(s) (~${Math.round(estimatedImageBytes / 1024)} KB raw), re-uploaded across turns (~${imgMb} MB total).`,
+        action:
+          locale === "zh"
+            ? "长会话看图/截图审查请使用 invoke_subagent 委派只读子代理看图并仅返回纯文本结论，或在阶段完成后立即 /compact 清理图片历史。"
+            : "Delegate image/screenshot inspection to a read-only subagent returning text-only findings, or run /compact after completing visual review.",
+        estimated_savings_pct: "25–60% multimodal upload",
       });
     }
   }

@@ -38,7 +38,7 @@ describe("Session Lifecycle State Machine & Hook Check (P0 + P2)", () => {
     await rm(tempDir, { recursive: true, force: true });
   });
 
-  it("holds cache below 120K and in 120K-160K warm cache zone", () => {
+  it("holds cache below 120K and in 120K-150K warm cache zone", () => {
     const low = evaluateSessionLifecycle(
       makeMetrics({ current_input_tokens: 110_000 }),
       undefined,
@@ -62,10 +62,10 @@ describe("Session Lifecycle State Machine & Hook Check (P0 + P2)", () => {
     expect(warm.decision.should_notify).toBe(false);
   });
 
-  it("triggers SUGGEST_COMPACT at 160K-240K with warm cache and >=30 planner turns", () => {
+  it("triggers SUGGEST_COMPACT at 150K-240K with warm cache and >=25 planner turns, and tightens cooldown in 180K-240K", () => {
     const tooFewTurns = evaluateSessionLifecycle(
       makeMetrics({
-        current_input_tokens: 180_000,
+        current_input_tokens: 155_000,
         recent_cache_hit_pct: 92,
         planner_turns_since_compact: 20,
       }),
@@ -74,7 +74,22 @@ describe("Session Lifecycle State Machine & Hook Check (P0 + P2)", () => {
     );
     expect(tooFewTurns.decision.action).toBe("HOLD_CACHE");
 
-    const compact = evaluateSessionLifecycle(
+    const compact150 = evaluateSessionLifecycle(
+      makeMetrics({
+        current_input_tokens: 155_000,
+        recent_cache_hit_pct: 95,
+        planner_turns_since_compact: 25,
+      }),
+      undefined,
+      { nowMs, locale: "zh" },
+    );
+    expect(compact150.decision.action).toBe("SUGGEST_COMPACT");
+    expect(compact150.decision.reason_code).toBe("LATENCY_INFLECTION_COMPACT");
+    expect(compact150.decision.should_notify).toBe(true);
+    expect(compact150.decision.message).toContain("/compact");
+
+    // 180K-240K tightens cooldown to 8 turns and emits stronger handoff/compact advice
+    const compact184 = evaluateSessionLifecycle(
       makeMetrics({
         current_input_tokens: 184_000,
         recent_cache_hit_pct: 96.2,
@@ -83,10 +98,21 @@ describe("Session Lifecycle State Machine & Hook Check (P0 + P2)", () => {
       undefined,
       { nowMs, locale: "zh" },
     );
-    expect(compact.decision.action).toBe("SUGGEST_COMPACT");
-    expect(compact.decision.reason_code).toBe("LATENCY_INFLECTION_COMPACT");
-    expect(compact.decision.should_notify).toBe(true);
-    expect(compact.decision.message).toContain("/compact");
+    expect(compact184.decision.action).toBe("SUGGEST_COMPACT");
+    expect(compact184.decision.should_notify).toBe(true);
+    expect(compact184.decision.cooldown_until_turn).toBe(43);
+    expect(compact184.decision.message).toContain("180K–240K");
+
+    const renotifyAt8Turns = evaluateSessionLifecycle(
+      makeMetrics({
+        current_input_tokens: 190_000,
+        recent_cache_hit_pct: 96,
+        planner_turns_since_compact: 43,
+      }),
+      compact184.nextState,
+      { nowMs: nowMs + 301_000, locale: "zh" },
+    );
+    expect(renotifyAt8Turns.decision.should_notify).toBe(true);
   });
 
   it("triggers SUGGEST_NEW_SESSION on cold cache (>=100K & idle>=300s or hit<50%) and >=240K watermark", () => {
@@ -158,11 +184,11 @@ describe("Session Lifecycle State Machine & Hook Check (P0 + P2)", () => {
     expect(rate429.decision.action).toBe("URGENT_ROTATE");
   });
 
-  it("enforces hysteresis (120K-160K), tiered cooldowns, and >=40% drop / compact reset", () => {
-    // 1. Enter SUGGEST_COMPACT at 170K
+  it("enforces hysteresis (120K-150K), tiered cooldowns, and >=40% drop / compact reset", () => {
+    // 1. Enter SUGGEST_COMPACT at 165K
     const step1 = evaluateSessionLifecycle(
       makeMetrics({
-        current_input_tokens: 170_000,
+        current_input_tokens: 165_000,
         planner_turns_since_compact: 35,
       }),
       undefined,
@@ -171,7 +197,7 @@ describe("Session Lifecycle State Machine & Hook Check (P0 + P2)", () => {
     expect(step1.decision.action).toBe("SUGGEST_COMPACT");
     expect(step1.decision.should_notify).toBe(true);
 
-    // 2. Drop to 135K (in 120K-160K band) -> hysteresis keeps SUGGEST_COMPACT, cooldown suppresses notify
+    // 2. Drop to 135K (in 120K-150K band) -> hysteresis keeps SUGGEST_COMPACT, cooldown suppresses notify
     const step2 = evaluateSessionLifecycle(
       makeMetrics({
         current_input_tokens: 135_000,
@@ -310,5 +336,90 @@ describe("Session Lifecycle State Machine & Hook Check (P0 + P2)", () => {
       "--json",
     ]);
     expect(process.exitCode).toBe(0);
+  });
+
+  it("logs hook_check traces and records compact_adopted lifecycle_outcome when advice is adopted", async () => {
+    const transcriptPath = join(tempDir, "adopt_transcript.jsonl");
+    const stateFilePath = join(tempDir, "cache", "session_advice_state.json");
+    const traceDir = join(tempDir, "traces");
+
+    const initialLines = [
+      JSON.stringify({
+        step_index: 1,
+        type: "USER_INPUT",
+        source: "USER_EXPLICIT",
+        created_at: new Date(nowMs - 30_000).toISOString(),
+      }),
+      JSON.stringify({
+        step_index: 30,
+        type: "PLANNER_RESPONSE",
+        model: "gemini-4-neon",
+        input_tokens: 8_000,
+        cache_read_tokens: 152_000,
+        output_tokens: 600,
+        created_at: new Date(nowMs - 5_000).toISOString(),
+      }),
+    ];
+    await writeFile(transcriptPath, initialLines.join("\n"), "utf8");
+
+    const advised = await runHookCheck({
+      transcriptPath,
+      stateFilePath,
+      traceDir,
+      nowMs,
+      lang: "zh",
+    });
+    expect(advised.decision.should_notify).toBe(true);
+    expect(advised.decision.action).toBe("SUGGEST_COMPACT");
+
+    const afterCompactLines = [
+      ...initialLines,
+      JSON.stringify({
+        step_index: 31,
+        type: "compact",
+        created_at: new Date(nowMs + 10_000).toISOString(),
+      }),
+      JSON.stringify({
+        step_index: 32,
+        type: "PLANNER_RESPONSE",
+        model: "gemini-4-neon",
+        input_tokens: 4_000,
+        cache_read_tokens: 28_000,
+        output_tokens: 300,
+        created_at: new Date(nowMs + 15_000).toISOString(),
+      }),
+    ];
+    await writeFile(transcriptPath, afterCompactLines.join("\n"), "utf8");
+
+    const adopted = await runHookCheck({
+      transcriptPath,
+      stateFilePath,
+      traceDir,
+      nowMs: nowMs + 20_000,
+      lang: "zh",
+    });
+    expect(adopted.decision.reset_applied).toBe(true);
+    expect(adopted.decision.action).toBe("HOLD_CACHE");
+
+    const { formatShanghaiDate } = await import("../src/utils/trace-logger.js");
+    const traceFile = join(traceDir, `${formatShanghaiDate(nowMs)}.jsonl`);
+    const traceRows = (await readFile(traceFile, "utf8"))
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+
+    const hookChecks = traceRows.filter((r) => r.stage === "hook_check");
+    const outcomes = traceRows.filter((r) => r.stage === "lifecycle_outcome");
+    expect(hookChecks).toHaveLength(2);
+    expect(hookChecks[0]?.est_http_upload_bytes).toBeGreaterThan(0);
+    expect(hookChecks[0]?.est_http_download_bytes).toBe(2400);
+    expect(outcomes).toHaveLength(1);
+    expect(outcomes[0]).toMatchObject({
+      outcome: "compact_adopted",
+      advised_action: "SUGGEST_COMPACT",
+      tokens_before: 160_000,
+      tokens_after: 32_000,
+      tokens_dropped: 128_000,
+    });
   });
 });

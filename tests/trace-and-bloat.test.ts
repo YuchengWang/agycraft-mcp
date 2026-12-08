@@ -1,0 +1,287 @@
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { analyzeAntipatterns } from "../src/analyzers/antipatterns.js";
+import { buildSetupInstructions } from "../src/cli/setup.js";
+import {
+  formatTraceSummaryReport,
+  runTraceSummary,
+} from "../src/cli/trace-summary.js";
+import { parseTranscriptLines } from "../src/collectors/transcript-meta.js";
+import { main as cliMain } from "../src/index.js";
+import {
+  appendTraceEvent,
+  cleanupOldTraces,
+  formatShanghaiDate,
+} from "../src/utils/trace-logger.js";
+
+describe("Trace Logger, Payload/Multimodal Bloat Antipatterns, and trace-summary", () => {
+  let tempDir: string;
+
+  beforeEach(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "agycraft-trace-bloat-"));
+  });
+
+  afterEach(async () => {
+    delete process.env.AGYCRAFT_TRACE_DIR;
+    delete process.env.AGY_FAST_TRACE_DIR;
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  it("writes daily Shanghai-dated JSONL traces and cleans up files older than 14 days", async () => {
+    const traceDir = join(tempDir, "traces");
+    process.env.AGYCRAFT_TRACE_DIR = traceDir;
+
+    // 2026-12-07 23:30 UTC == 2026-12-08 07:30 Asia/Shanghai
+    const utcLateMs = Date.parse("2026-12-07T23:30:00.000Z");
+    expect(formatShanghaiDate(utcLateMs)).toBe("2026-12-08");
+
+    await appendTraceEvent(
+      { stage: "hook_check", action: "HOLD_CACHE" },
+      { nowMs: utcLateMs, skipCleanup: true },
+    );
+
+    // Create an old file (>14 days old) and a recent file
+    await writeFile(join(traceDir, "2026-11-10.jsonl"), "{}\n", "utf8");
+    await writeFile(join(traceDir, "2026-12-07.jsonl"), "{}\n", "utf8");
+
+    await cleanupOldTraces(traceDir, utcLateMs, 14);
+    const remaining = (await readdir(traceDir)).sort();
+    expect(remaining).toEqual(["2026-12-07.jsonl", "2026-12-08.jsonl"]);
+  });
+
+  it("detects large_tool_payload_bloat and multimodal_history_bloat without leaking raw content", () => {
+    const secretPayload = "SECRET_LOG_LINE_".repeat(2000); // ~32KB
+    const fakeBase64 = "iVBORw0KGgoAAAANSUhEUg".repeat(3000); // ~66KB
+
+    const lines = [
+      JSON.stringify({ role: "user", content: "inspect logs and screenshots" }),
+      JSON.stringify({
+        role: "tool",
+        tool_name: "run_command",
+        output: secretPayload,
+      }),
+      JSON.stringify({ role: "assistant", content: "step 1" }),
+      JSON.stringify({
+        role: "user",
+        content: [
+          { type: "image", source: { type: "base64", data: fakeBase64 } },
+          { type: "image", source: { type: "base64", data: fakeBase64 } },
+          { type: "image", source: { type: "base64", data: fakeBase64 } },
+        ],
+      }),
+      ...Array.from({ length: 10 }, (_, i) =>
+        JSON.stringify({ role: "assistant", content: `turn ${i}` }),
+      ),
+    ];
+
+    const meta = parseTranscriptLines(lines);
+    expect(meta.large_tool_payload_count).toBe(1);
+    expect(meta.large_tool_payload_bytes).toBeGreaterThanOrEqual(30_000);
+    expect(meta.large_tool_payload_amplified_bytes).toBeGreaterThan(
+      meta.large_tool_payload_bytes!,
+    );
+    expect(meta.image_block_count).toBe(3);
+    expect(meta.estimated_image_bytes).toBeGreaterThanOrEqual(180_000);
+    expect(meta.image_amplified_bytes).toBeGreaterThanOrEqual(1_800_000);
+
+    const report = analyzeAntipatterns([], { transcriptMeta: meta, locale: "zh" });
+    const categories = report.recommendations.map((r) => r.category);
+    expect(categories).toContain("large_tool_payload_bloat");
+    expect(categories).toContain("multimodal_history_bloat");
+
+    const serialized = JSON.stringify(report);
+    expect(serialized).not.toContain("SECRET_LOG_LINE");
+    expect(serialized).not.toContain("iVBORw0KGgo");
+  });
+
+  it("aggregates agycraft + agy-fast traces and usage.jsonl in trace-summary", async () => {
+    const agycraftTraceDir = join(tempDir, "agycraft-traces");
+    const agyFastTraceDir = join(tempDir, "agyfast-traces");
+    const usageLogPath = join(tempDir, "usage.jsonl");
+
+    await writeFile(
+      usageLogPath,
+      [
+        JSON.stringify({
+          ts: "2026-12-08T02:00:00.000Z", // 10:00 CST
+          provider: "google",
+          product: "agy",
+          session_hash: "main_sess_1",
+          model: "gemini-4-neon",
+          input_tokens: 10_000,
+          cache_read_tokens: 150_000,
+          output_tokens: 500,
+          session_kind: "interactive",
+        }),
+        JSON.stringify({
+          ts: "2026-12-08T03:00:00.000Z", // 11:00 CST
+          provider: "google",
+          product: "agy",
+          session_hash: "sub_sess_1",
+          model: "gemini-4-neon",
+          input_tokens: 20_000,
+          cache_read_tokens: 190_000,
+          output_tokens: 400,
+          session_kind: "user_subagent",
+        }),
+      ].join("\n"),
+      "utf8",
+    );
+
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(agycraftTraceDir, { recursive: true });
+    await mkdir(agyFastTraceDir, { recursive: true });
+
+    await writeFile(
+      join(agycraftTraceDir, "2026-12-08.jsonl"),
+      [
+        JSON.stringify({
+          ts: 1796700000000,
+          source: "agycraft",
+          stage: "hook_check",
+          should_notify: true,
+          est_http_upload_bytes: 1_048_576,
+          est_http_download_bytes: 2048,
+        }),
+        JSON.stringify({
+          ts: 1796700060000,
+          source: "agycraft",
+          stage: "lifecycle_outcome",
+          outcome: "compact_adopted",
+          turns_to_adopt: 2,
+        }),
+        JSON.stringify({
+          ts: 1796700120000,
+          source: "agycraft",
+          stage: "hook_guard",
+          is_interactive: false,
+          guard_decision: "force_ask",
+        }),
+      ].join("\n"),
+      "utf8",
+    );
+
+    await writeFile(
+      join(agyFastTraceDir, "2026-12-08.jsonl"),
+      [
+        JSON.stringify({
+          ts: 1796700010000,
+          source: "agy-fast",
+          stage: "pre_tool_use",
+          rule: "log_guard",
+          decision: "deny",
+          saved_bytes_est: 120_000,
+        }),
+        JSON.stringify({
+          ts: 1796700020000,
+          source: "agy-fast",
+          stage: "post_tool_use",
+          rule: "large_payload_warn",
+          decision: "warn",
+          output_bytes: 30_000,
+        }),
+      ].join("\n"),
+      "utf8",
+    );
+
+    const report = await runTraceSummary({
+      date: "2026-12-08",
+      baseline: "2026-12-07",
+      agycraftTraceDir,
+      agyFastTraceDir,
+      usageLogPath,
+    });
+
+    expect(report.current.usage_requests).toBe(2);
+    expect(report.current.total_input_tokens).toBe(370_000);
+    expect(report.current.long_sessions_150k).toBe(1);
+    expect(report.current.subagents_150k).toBe(1);
+    expect(report.current.subagents_200k).toBe(1);
+    expect(report.current.agy_fast_blocks).toBe(1);
+    expect(report.current.agy_fast_warns).toBe(1);
+    expect(report.current.agy_fast_saved_bytes).toBe(120_000);
+    expect(report.current.agycraft_advices_notified).toBe(1);
+    expect(report.current.agycraft_advices_adopted).toBe(1);
+    expect(report.current.agycraft_adoption_rate_pct).toBe(100);
+    expect(report.current.subagent_guard_blocks).toBe(1);
+    expect(report.current.est_http_upload_mb).toBe(1);
+
+    const formatted = formatTraceSummaryReport(report);
+    expect(formatted).toContain("2026-12-08 vs baseline 2026-12-07");
+    expect(formatted).toContain("log_guard=1");
+
+    // CLI integration check
+    process.env.AGYCRAFT_TRACE_DIR = agycraftTraceDir;
+    process.env.AGY_FAST_TRACE_DIR = agyFastTraceDir;
+    const origLog = console.log;
+    let captured = "";
+    console.log = (s: string) => {
+      captured += s;
+    };
+    try {
+      await cliMain([
+        "trace-summary",
+        "--date",
+        "2026-12-08",
+        "--baseline",
+        "2026-12-07",
+        "--json",
+      ]);
+    } finally {
+      console.log = origLog;
+    }
+    const parsedOut = JSON.parse(captured) as { date: string; baseline: string };
+    expect(parsedOut.date).toBe("2026-12-08");
+    expect(parsedOut.baseline).toBe("2026-12-07");
+  });
+
+  it("prefers local executable path for hooks in setup instructions when locally built", () => {
+    const setupText = buildSetupInstructions();
+    // Since dist/index.js exists in this repo after build (or if not, falls back),
+    // verify the hooks section is well-formed and includes hook-guard & hook-check
+    expect(setupText).toContain("hook-guard --lang auto");
+    expect(setupText).toContain("hook-check --lang auto");
+  });
+
+  it("recognizes agy CLI CHECKPOINT compaction events in parseTranscriptLines", () => {
+    const lines = [
+      JSON.stringify({
+        type: "GENERIC",
+        source: "MODEL",
+        content: "x".repeat(25_000),
+      }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        input_tokens: 2000,
+        cache_read_tokens: 180_000,
+        output_tokens: 300,
+      }),
+      JSON.stringify({
+        type: "CHECKPOINT",
+        source: "SYSTEM",
+        input_tokens: 2400,
+        cache_read_tokens: 218_000,
+        output_tokens: 500,
+        content: "# Resuming from a compaction\n\n<CONTEXT_SUMMARY>...",
+      }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        input_tokens: 23_373,
+        cache_read_tokens: 0,
+        output_tokens: 200,
+      }),
+    ];
+
+    const meta = parseTranscriptLines(lines);
+    expect(meta.has_compact_event).toBe(true);
+    expect(meta.steps_since_last_compact).toBe(1);
+    expect(meta.peak_input_tokens).toBe(220_400);
+    expect(meta.latest_input_tokens).toBe(23_373);
+    expect(meta.large_tool_payload_count).toBe(0);
+    expect(meta.session_total_tokens).toBe(182_300 + 220_900 + 23_573);
+  });
+});

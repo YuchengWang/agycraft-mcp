@@ -26,6 +26,9 @@ export interface SessionLifecycleMetrics {
   model_context_limit: number;
   has_recent_compact?: boolean;
   previous_input_tokens?: number;
+  model?: string;
+  latest_output_tokens?: number;
+  estimated_image_bytes?: number;
 }
 
 export interface SessionLifecycleDecision {
@@ -63,6 +66,7 @@ const COOLDOWN_TURNS: Record<Exclude<LifecycleAction, "HOLD_CACHE">, number> = {
   SUGGEST_NEW_SESSION: 10,
   URGENT_ROTATE: 3,
 };
+const HIGH_COMPACT_COOLDOWN_TURNS = 8;
 
 function formatTokensK(tokens: number): string {
   if (tokens >= 1000) {
@@ -87,7 +91,9 @@ export function formatLifecycleAdvice(
   if (locale === "zh") {
     switch (action) {
       case "SUGGEST_COMPACT":
-        return `[agycraft] 当前上下文已达 ${cLabel} (KV 命中 ${hitLabel})，已跨过 150K 延迟拐点；建议在当前阶段收尾后运行 /compact（避免中断热缓存）。`;
+        return m.current_input_tokens >= 180_000
+          ? `[agycraft] 当前上下文已达 ${cLabel} (KV 命中 ${hitLabel})，处于 180K–240K 高水位区间；请在当前阶段收口后立即 /compact 或总结交接后新开会话。`
+          : `[agycraft] 当前上下文已达 ${cLabel} (KV 命中 ${hitLabel})，已跨过 150K 延迟拐点；建议在当前阶段收尾后运行 /compact（避免中断热缓存）。`;
       case "SUGGEST_NEW_SESSION":
         return reason === "CACHE_EXPIRED_NEW_SESSION"
           ? `[agycraft] 上下文 ${cLabel} 且 KV 缓存已冷 (空闲 ${Math.round(m.idle_gap_sec)}s / 命中 ${hitLabel})；建议总结当前结论后新开会话，避免冷启动全额计费。`
@@ -99,7 +105,9 @@ export function formatLifecycleAdvice(
 
   switch (action) {
     case "SUGGEST_COMPACT":
-      return `[agycraft] Context reached ${cLabel} (KV cache hit ${hitLabel}), past the 150K latency inflection; run /compact at the next phase milestone to preserve warm cache.`;
+      return m.current_input_tokens >= 180_000
+        ? `[agycraft] Context reached ${cLabel} (KV cache hit ${hitLabel}), in the 180K-240K high-watermark zone; run /compact immediately after wrapping up this phase or hand off to a new session.`
+        : `[agycraft] Context reached ${cLabel} (KV cache hit ${hitLabel}), past the 150K latency inflection; run /compact at the next phase milestone to preserve warm cache.`;
     case "SUGGEST_NEW_SESSION":
       return reason === "CACHE_EXPIRED_NEW_SESSION"
         ? `[agycraft] Context is ${cLabel} with cold KV cache (idle ${Math.round(m.idle_gap_sec)}s / hit ${hitLabel}); start a new session with a short summary to avoid cold-start re-billing.`
@@ -159,16 +167,16 @@ export function evaluateSessionLifecycle(
     action = "SUGGEST_NEW_SESSION";
     reason = "CACHE_EXPIRED_NEW_SESSION";
   }
-  // 3. Latency inflection (160K-240K) with warm cache (>=85%, idle < 300s) & >=30 planner turns -> /compact
-  else if (c >= 160_000 && h >= 85 && idle < 300 && m.planner_turns_since_compact >= 30) {
+  // 3. Latency inflection (150K-240K) with warm cache (>=85%, idle < 300s) & >=25 planner turns -> /compact
+  else if (c >= 150_000 && h >= 85 && idle < 300 && m.planner_turns_since_compact >= 25) {
     action = "SUGGEST_COMPACT";
     reason = "LATENCY_INFLECTION_COMPACT";
   }
-  // 4. Hysteresis: stay in SUGGEST_COMPACT between 120K and 160K until dropping below 120K
+  // 4. Hysteresis: stay in SUGGEST_COMPACT between 120K and 150K until dropping below 120K
   else if (
     effectivePrevState?.last_action === "SUGGEST_COMPACT" &&
     c >= 120_000 &&
-    c < 160_000
+    c < 150_000
   ) {
     action = "SUGGEST_COMPACT";
     reason = "LATENCY_INFLECTION_COMPACT";
@@ -199,6 +207,9 @@ export function evaluateSessionLifecycle(
     ? ACTION_RANK[action] > ACTION_RANK[effectivePrevState.last_action]
     : action !== "HOLD_CACHE";
 
+  const compactCooldownTurns =
+    c >= 180_000 ? HIGH_COMPACT_COOLDOWN_TURNS : COOLDOWN_TURNS.SUGGEST_COMPACT;
+
   let shouldNotify = false;
   if (action !== "HOLD_CACHE") {
     if (upgraded) {
@@ -213,8 +224,8 @@ export function evaluateSessionLifecycle(
       shouldNotify = true;
     } else if (
       action === "SUGGEST_COMPACT" &&
-      turnGap >= COOLDOWN_TURNS.SUGGEST_COMPACT &&
-      secGap >= 600
+      turnGap >= compactCooldownTurns &&
+      secGap >= (c >= 180_000 ? 300 : 600)
     ) {
       shouldNotify = true;
     }
@@ -236,12 +247,18 @@ export function evaluateSessionLifecycle(
         last_observed_tokens: c,
       };
 
+  const effectiveCooldown =
+    action === "SUGGEST_COMPACT"
+      ? compactCooldownTurns
+      : action !== "HOLD_CACHE"
+        ? COOLDOWN_TURNS[action]
+        : 0;
   const cooldownUntilTurn =
     action !== "HOLD_CACHE"
       ? (shouldNotify
           ? m.planner_turns_since_compact
           : (effectivePrevState?.last_notified_turn ?? m.planner_turns_since_compact)) +
-        COOLDOWN_TURNS[action]
+        effectiveCooldown
       : undefined;
 
   return {

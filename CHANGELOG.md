@@ -5,6 +5,26 @@ All notable changes to `agycraft-mcp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-12-08
+
+### Added
+
+- **`trace-summary` CLI Subcommand (`src/cli/trace-summary.ts`, `src/index.ts`)**: Added `agycraft-mcp trace-summary [--date YYYY-MM-DD] [--baseline YYYY-MM-DD] [--json]` to merge `usage.jsonl` / `rollups` with daily `traces/YYYY-MM-DD.jsonl` logs from `agycraft` and `agy-fast`, reporting request volume, token averages, KV cache hit rate, `/compact` advice adoption, and estimated HTTP upload traffic side-by-side.
+- **Daily JSONL Trace Logger (`src/utils/trace-logger.ts`)**: Added local daily trace logging under `<cacheDir>/traces/YYYY-MM-DD.jsonl` (Asia/Shanghai date, 14-day retention cleanup) for `hook_guard` and `hook_check` events, including `est_http_upload_bytes` and `est_http_download_bytes`.
+- **Payload & Multimodal Bloat Antipatterns (`src/analyzers/antipatterns.ts`, `src/collectors/transcript-meta.ts`)**: Added `large_tool_payload_bloat` (`>= 20 KB` tool responses) and `multimodal_history_bloat` (image blocks persisting in main-session history) diagnostics, surfacing `large_tool_payload_count`, `large_tool_payload_amplified_bytes`, `image_block_count`, and `image_amplified_bytes` in `get_saving_recommendations`.
+- **`/compact` Advice Adoption Tracking (`src/cli/hook-check.ts`)**: Added `pending_advice` state tracking across turns to verify whether `SUGGEST_COMPACT` recommendations resulted in `compact_adopted` token drops.
+
+### Changed
+
+- **Lifecycle-Aware `/compact` Thresholds (`src/analyzers/session-lifecycle.ts`)**: Lowered `SUGGEST_COMPACT` threshold to `150K` tokens (when `>= 25` turns since last compact) and added an `8`-turn cooldown in the `180K–240K` zone to protect KV prefix caching.
+- **Tiered Subagent Token Guardrails (`src/cli/hook-guard.ts`)**: Enforced `>= 150K` warning and `>= 200K` blocking on subagent `PreToolUse` calls so subagents distill and return findings before context snowballs.
+- **Local Executable Preference in Hook/Setup Snippets (`src/cli/hook-manage.ts`, `src/cli/setup.ts`)**: Preferred locally built `dist/index.js` / local executable paths before falling back to `npx -y agycraft-mcp@latest`.
+- **Test Coverage**: Expanded test suite to **18/18** test files and **177/177** passing tests (`tests/trace-and-bloat.test.ts`).
+
+### Fixed
+
+- **`agy` CLI `CHECKPOINT` Compaction Recognition (`src/collectors/transcript-meta.ts`)**: Updated `parseTranscriptLines` to recognize `type: "CHECKPOINT"` (`source: "SYSTEM"`) compaction entries, crediting the compaction step's own token usage before resetting `steps_since_last_compact`, `activeLargePayloadBytes`, and `activeImageBytes`.
+
 ## [0.4.1] - 2026-12-07
 
 ### Added

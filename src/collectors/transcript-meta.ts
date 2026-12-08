@@ -49,6 +49,12 @@ export interface TranscriptStructuralMeta {
   session_total_tokens?: number;
   peak_input_tokens?: number;
   latest_input_tokens?: number;
+  large_tool_payload_count?: number;
+  large_tool_payload_bytes?: number;
+  large_tool_payload_amplified_bytes?: number;
+  image_block_count?: number;
+  estimated_image_bytes?: number;
+  image_amplified_bytes?: number;
 }
 
 const SAFE_TOOL_NAME_RE = /^[a-zA-Z0-9._-]{1,48}$/;
@@ -170,6 +176,105 @@ function extractFilePathsFromArgs(args: unknown): string[] {
   return paths;
 }
 
+const LARGE_TOOL_PAYLOAD_THRESHOLD_BYTES = 20 * 1024;
+const DEFAULT_IMAGE_BLOCK_BYTES = 100_000;
+const SCREENSHOT_TOOL_RE = /(take_screenshot|get_desktop_state|screenshot)/i;
+
+function estimateValueBytes(val: unknown): number {
+  if (typeof val === "string") {
+    return Buffer.byteLength(val, "utf8");
+  }
+  if (val && typeof val === "object") {
+    try {
+      return Buffer.byteLength(JSON.stringify(val), "utf8");
+    } catch {
+      return 0;
+    }
+  }
+  return 0;
+}
+
+function extractImageBlockStatsFromRecord(
+  parsed: Record<string, unknown>,
+  toolNames: string[],
+): { count: number; bytes: number } {
+  let count = 0;
+  let bytes = 0;
+
+  const scanArray = (raw: unknown) => {
+    if (!Array.isArray(raw)) {
+      return;
+    }
+    for (const item of raw) {
+      if (!item || typeof item !== "object") {
+        continue;
+      }
+      const b = item as Record<string, unknown>;
+      const typeStr = typeof b.type === "string" ? b.type.toLowerCase() : "";
+      if (typeStr === "image" || typeStr === "image_url") {
+        count += 1;
+        const src =
+          b.source && typeof b.source === "object"
+            ? (b.source as Record<string, unknown>)
+            : null;
+        const imgUrl =
+          b.image_url && typeof b.image_url === "object"
+            ? (b.image_url as Record<string, unknown>)
+            : null;
+        if (src && typeof src.data === "string") {
+          bytes += src.data.length;
+        } else if (
+          imgUrl &&
+          typeof imgUrl.url === "string" &&
+          imgUrl.url.startsWith("data:image/")
+        ) {
+          bytes += imgUrl.url.length;
+        } else {
+          bytes += DEFAULT_IMAGE_BLOCK_BYTES;
+        }
+      } else {
+        const inline =
+          (b.inlineData && typeof b.inlineData === "object"
+            ? (b.inlineData as Record<string, unknown>)
+            : null) ??
+          (b.inline_data && typeof b.inline_data === "object"
+            ? (b.inline_data as Record<string, unknown>)
+            : null);
+        if (inline) {
+          const mime =
+            typeof inline.mimeType === "string"
+              ? inline.mimeType
+              : typeof inline.mime_type === "string"
+                ? inline.mime_type
+                : "";
+          if (mime.startsWith("image/") || typeof inline.data === "string") {
+            count += 1;
+            bytes +=
+              typeof inline.data === "string"
+                ? inline.data.length
+                : DEFAULT_IMAGE_BLOCK_BYTES;
+          }
+        }
+      }
+    }
+  };
+
+  scanArray(parsed.content);
+  scanArray(parsed.parts);
+  if (parsed.message && typeof parsed.message === "object") {
+    const msg = parsed.message as Record<string, unknown>;
+    scanArray(msg.content);
+    scanArray(msg.parts);
+  }
+
+  if (count === 0 && toolNames.some((t) => SCREENSHOT_TOOL_RE.test(t))) {
+    count += 1;
+    bytes += 150_000;
+  }
+
+  return { count, bytes };
+}
+
 function sanitizeToolCategory(raw: unknown): string {
   if (typeof raw !== "string") {
     return "unknown_tool";
@@ -224,6 +329,14 @@ export function parseTranscriptLines(
   let latestInputTokens = 0;
   let sessionTotalTokens = 0;
   let pendingPollingReset = false;
+  let largeToolPayloadCount = 0;
+  let largeToolPayloadBytes = 0;
+  let activeLargePayloadBytes = 0;
+  let largeToolPayloadAmplifiedBytes = 0;
+  let imageBlockCount = 0;
+  let estimatedImageBytes = 0;
+  let activeImageBytes = 0;
+  let imageAmplifiedBytes = 0;
 
   interface ToolTurnEvent {
     isPolling: boolean;
@@ -273,6 +386,27 @@ export function parseTranscriptLines(
     return { isPollingPrimitive: isPollingToolCall(toolName, parsedArgs) };
   };
 
+  const isCompactTranscriptEvent = (
+    eventType: string,
+    source: string,
+    content: unknown,
+  ): boolean => {
+    if (eventType === "compact" || eventType === "compaction") {
+      return true;
+    }
+    if (eventType !== "checkpoint" || source !== "SYSTEM") {
+      return false;
+    }
+    if (typeof content !== "string") {
+      return false;
+    }
+    const head = content.slice(0, 256).toLowerCase();
+    return (
+      head.includes("resuming from a compaction") ||
+      head.includes("<context_summary>")
+    );
+  };
+
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) {
@@ -293,13 +427,6 @@ export function parseTranscriptLines(
       typeof parsed.type === "string" ? parsed.type.toLowerCase() : "";
     const source =
       typeof parsed.source === "string" ? parsed.source.toUpperCase() : "";
-
-    if (eventType === "compact" || eventType === "compaction") {
-      hasCompactEvent = true;
-      stepsSinceLastCompact = 0;
-      seenReadFileHashes.clear();
-      continue;
-    }
 
     const usageObj =
       parsed.usage && typeof parsed.usage === "object" && !Array.isArray(parsed.usage)
@@ -330,6 +457,15 @@ export function parseTranscriptLines(
       }
     }
 
+    if (isCompactTranscriptEvent(eventType, source, parsed.content)) {
+      hasCompactEvent = true;
+      stepsSinceLastCompact = 0;
+      seenReadFileHashes.clear();
+      activeLargePayloadBytes = 0;
+      activeImageBytes = 0;
+      continue;
+    }
+
     if (
       role === "user" ||
       eventType === "user_message" ||
@@ -348,8 +484,11 @@ export function parseTranscriptLines(
       eventType === "planner_response"
     ) {
       assistantTurns += 1;
+      largeToolPayloadAmplifiedBytes += activeLargePayloadBytes;
+      imageAmplifiedBytes += activeImageBytes;
     }
 
+    const lineToolNames: string[] = [];
     let turnHasToolCalls = false;
     const turnPollingTools: string[] = [];
 
@@ -362,6 +501,7 @@ export function parseTranscriptLines(
         turnHasToolCalls = true;
         const tcObj = tc as Record<string, unknown>;
         const toolName = sanitizeToolCategory(tcObj.tool_name ?? tcObj.name);
+        lineToolNames.push(toolName);
         const { isPollingPrimitive } = trackToolRedundancy(
           toolName,
           tcObj.arguments ?? tcObj.args ?? tcObj.input ?? tcObj.params,
@@ -409,6 +549,7 @@ export function parseTranscriptLines(
       turnHasToolCalls = true;
       toolCallCount += 1;
       const toolName = sanitizeToolCategory(parsed.tool_name ?? parsed.name);
+      lineToolNames.push(toolName);
       const { isPollingPrimitive } = trackToolRedundancy(
         toolName,
         parsed.arguments ?? parsed.args ?? parsed.input ?? parsed.params,
@@ -449,6 +590,53 @@ export function parseTranscriptLines(
         resetStreakBefore: pendingPollingReset,
       });
       pendingPollingReset = false;
+    }
+
+    // Track large tool payloads (>= 20KB) without retaining any content
+    const isToolResultRow =
+      role === "tool" ||
+      eventType === "tool_result" ||
+      eventType === "function_response";
+    if (isToolResultRow) {
+      const explicitBytes = firstNonNegInt(parsed.output_bytes, parsed.result_bytes);
+      const payloadBytes =
+        explicitBytes > 0
+          ? explicitBytes
+          : estimateValueBytes(
+              parsed.output ?? parsed.result ?? parsed.content ?? parsed.response,
+            );
+      if (payloadBytes >= LARGE_TOOL_PAYLOAD_THRESHOLD_BYTES) {
+        largeToolPayloadCount += 1;
+        largeToolPayloadBytes += payloadBytes;
+        activeLargePayloadBytes += payloadBytes;
+      }
+    } else if (role === "user" || eventType === "user") {
+      const msgContent =
+        parsed.message && typeof parsed.message === "object"
+          ? (parsed.message as Record<string, unknown>).content
+          : parsed.content;
+      if (Array.isArray(msgContent)) {
+        for (const item of msgContent) {
+          if (!item || typeof item !== "object") continue;
+          const b = item as Record<string, unknown>;
+          if (b.type === "tool_result") {
+            const payloadBytes = estimateValueBytes(b.content);
+            if (payloadBytes >= LARGE_TOOL_PAYLOAD_THRESHOLD_BYTES) {
+              largeToolPayloadCount += 1;
+              largeToolPayloadBytes += payloadBytes;
+              activeLargePayloadBytes += payloadBytes;
+            }
+          }
+        }
+      }
+    }
+
+    // Track multimodal/image blocks (metadata & byte estimates only, zero content access)
+    const imgStats = extractImageBlockStatsFromRecord(parsed, lineToolNames);
+    if (imgStats.count > 0) {
+      imageBlockCount += imgStats.count;
+      estimatedImageBytes += imgStats.bytes;
+      activeImageBytes += imgStats.bytes;
     }
   }
 
@@ -566,6 +754,12 @@ export function parseTranscriptLines(
     session_total_tokens: sessionTotalTokens,
     peak_input_tokens: peakInputTokens,
     latest_input_tokens: latestInputTokens,
+    large_tool_payload_count: largeToolPayloadCount,
+    large_tool_payload_bytes: largeToolPayloadBytes,
+    large_tool_payload_amplified_bytes: largeToolPayloadAmplifiedBytes,
+    image_block_count: imageBlockCount,
+    estimated_image_bytes: estimatedImageBytes,
+    image_amplified_bytes: imageAmplifiedBytes,
   };
 }
 
@@ -595,6 +789,12 @@ export function emptyTranscriptMeta(): TranscriptStructuralMeta {
     session_total_tokens: 0,
     peak_input_tokens: 0,
     latest_input_tokens: 0,
+    large_tool_payload_count: 0,
+    large_tool_payload_bytes: 0,
+    large_tool_payload_amplified_bytes: 0,
+    image_block_count: 0,
+    estimated_image_bytes: 0,
+    image_amplified_bytes: 0,
   };
 }
 

@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { evaluateSessionLifecycle } from "../analyzers/session-lifecycle.js";
 import { resolveLocale, type SupportedLocale } from "../i18n.js";
 import { getConfigDir } from "../paths.js";
+import { appendTraceEvent } from "../utils/trace-logger.js";
 import {
   extractTranscriptTailLifecycleMetrics,
   findLatestTranscriptPath,
@@ -16,6 +17,7 @@ const MAX_WINDOW_ENTRIES = 20;
 const MAX_SESSIONS = 50;
 const CONSECUTIVE_POLL_THRESHOLD = 3;
 const CONSECUTIVE_ERROR_THRESHOLD = 3;
+const SUBAGENT_WARNING_TOKENS = 150_000;
 const SUBAGENT_CRITICAL_TOKENS = 200_000;
 const MAIN_SESSION_CRITICAL_TOKENS = 400_000;
 
@@ -50,6 +52,7 @@ export interface HookGuardOptions {
   transcriptPath?: string;
   brainDir?: string | null;
   stateFilePath?: string;
+  traceDir?: string;
   tailBytes?: number;
   nowMs?: number;
   lang?: string;
@@ -647,11 +650,44 @@ export async function runHookGuardFormatted(
     state.sessions[parsedCall.sessionKey] = updatedEntries;
     await saveWatchdogState(stateFile, state);
 
-    const finalize = (decision: HookGuardDecision) => ({
-      decision,
-      format: resolvedFormat,
-      output: formatHookGuardDecision(decision, resolvedFormat),
-    });
+    let traceTokens = 0;
+    let traceCacheHitPct = 0;
+    let traceIsInteractive = true;
+    let traceAction = "HOLD_CACHE";
+    let traceOutputTokens = 0;
+    let traceImageBytes = 0;
+    let traceModel: string | undefined;
+
+    const finalize = async (
+      decision: HookGuardDecision,
+      reasonCode = "GUARD_ALLOW",
+    ) => {
+      const shouldNotify = decision.decision === "force_ask";
+      await appendTraceEvent(
+        {
+          ts: nowMs,
+          stage: "hook_guard",
+          session_hash: parsedCall.sessionKey,
+          tool: parsedCall.toolName,
+          is_interactive: traceIsInteractive,
+          ...(traceModel ? { model: traceModel } : {}),
+          current_input_tokens: traceTokens,
+          recent_cache_hit_pct: traceCacheHitPct,
+          action: shouldNotify && traceAction === "HOLD_CACHE" ? "URGENT_ROTATE" : traceAction,
+          reason_code: reasonCode,
+          should_notify: shouldNotify,
+          guard_decision: decision.decision,
+          est_http_upload_bytes: Math.round(traceTokens * 4.5 + traceImageBytes),
+          est_http_download_bytes: Math.round(traceOutputTokens * 4),
+        },
+        { traceDir: options?.traceDir, nowMs },
+      );
+      return {
+        decision,
+        format: resolvedFormat,
+        output: formatHookGuardDecision(decision, resolvedFormat),
+      };
+    };
 
     // 1. Polling Loop Guard (>=3 consecutive polling tools or identical calls)
     if (updatedEntries.length >= CONSECUTIVE_POLL_THRESHOLD) {
@@ -662,12 +698,13 @@ export async function runHookGuardFormatted(
           e.tool === currentEntry.tool && e.argsHash === currentEntry.argsHash,
       );
       if (allPolling || allIdentical) {
-        return finalize(
+        return await finalize(
           forceAskDecision(
             locale === "zh"
               ? `POLLING_LOOP_GUARD: 检测到连续 ${CONSECUTIVE_POLL_THRESHOLD} 次轮询/重复调用 (${currentEntry.tool})，建议 HOLD / COMPACT_NOW 或结束回合等待异步通知。`
               : `POLLING_LOOP_GUARD: Detected ${CONSECUTIVE_POLL_THRESHOLD} consecutive polling/identical calls (${currentEntry.tool}); HOLD / COMPACT_NOW or yield turn.`,
           ),
+          "POLLING_LOOP_GUARD",
         );
       }
     }
@@ -679,7 +716,12 @@ export async function runHookGuardFormatted(
       locale,
     );
     if (shellReason) {
-      return finalize(forceAskDecision(shellReason));
+      return await finalize(
+        forceAskDecision(shellReason),
+        shellReason.startsWith("SHELL_SLEEP_GUARD")
+          ? "SHELL_SLEEP_GUARD"
+          : "SHELL_ASYNC_GUARD",
+      );
     }
 
     // 3. O(1) Tail Transcript & Subagent Token Guard
@@ -691,7 +733,7 @@ export async function runHookGuardFormatted(
       (await findLatestTranscriptPath(options?.brainDir));
 
     if (!transcriptPath) {
-      return finalize(allowDecision());
+      return await finalize(allowDecision(), "NO_TRANSCRIPT");
     }
 
     const tailBytes = options?.tailBytes ?? DEFAULT_TAIL_BYTES;
@@ -703,13 +745,26 @@ export async function runHookGuardFormatted(
       }),
     ]);
 
+    if (metrics) {
+      traceTokens = metrics.current_input_tokens;
+      traceCacheHitPct = metrics.recent_cache_hit_pct;
+      traceIsInteractive = metrics.is_interactive;
+      traceOutputTokens = metrics.latest_output_tokens ?? 0;
+      traceImageBytes = metrics.estimated_image_bytes ?? 0;
+      traceModel = metrics.model;
+    } else if (tailSummary.claudeLatestInputTokens > 0) {
+      traceTokens = tailSummary.claudeLatestInputTokens;
+      traceIsInteractive = !tailSummary.claudeIsSidechain;
+    }
+
     if (tailSummary.consecutiveErrors >= CONSECUTIVE_ERROR_THRESHOLD) {
-      return finalize(
+      return await finalize(
         forceAskDecision(
           locale === "zh"
             ? `CONSECUTIVE_TOOL_ERRORS: 检测到连续 ${tailSummary.consecutiveErrors} 次工具调用失败，请先复盘根因再继续执行。`
             : `CONSECUTIVE_TOOL_ERRORS: Detected ${tailSummary.consecutiveErrors} consecutive tool errors; pause and diagnose root cause before retrying.`,
         ),
+        "CONSECUTIVE_TOOL_ERRORS",
       );
     }
 
@@ -718,24 +773,42 @@ export async function runHookGuardFormatted(
         tailSummary.claudeIsSidechain &&
         tailSummary.claudeLatestInputTokens >= SUBAGENT_CRITICAL_TOKENS
       ) {
-        return finalize(
+        traceAction = "URGENT_ROTATE";
+        return await finalize(
           forceAskDecision(
             locale === "zh"
               ? `COMPACT_NOW: 子代理上下文已达 ${Math.round(tailSummary.claudeLatestInputTokens / 1000)}K（>=200K 熔断阈值），请立即收尾并向主代理汇报。`
               : `COMPACT_NOW: Subagent context reached ${Math.round(tailSummary.claudeLatestInputTokens / 1000)}K (>=200K circuit breaker); wrap up and report back immediately.`,
           ),
+          "SUBAGENT_CRITICAL_BLOCK",
+        );
+      }
+      if (
+        tailSummary.claudeIsSidechain &&
+        tailSummary.claudeLatestInputTokens >= SUBAGENT_WARNING_TOKENS
+      ) {
+        traceAction = "SUGGEST_COMPACT";
+        return await finalize(
+          forceAskDecision(
+            locale === "zh"
+              ? `SUBAGENT_BUDGET_WARN: 子代理上下文已达 ${Math.round(tailSummary.claudeLatestInputTokens / 1000)}K（>=150K 预警阈值），请收敛已获取结论并准备回传父会话。`
+              : `SUBAGENT_BUDGET_WARN: Subagent context reached ${Math.round(tailSummary.claudeLatestInputTokens / 1000)}K (>=150K warning threshold); converge findings and prepare to report back.`,
+          ),
+          "SUBAGENT_BUDGET_WARN",
         );
       }
       if (
         !tailSummary.claudeIsSidechain &&
         tailSummary.claudeLatestInputTokens >= MAIN_SESSION_CRITICAL_TOKENS
       ) {
-        return finalize(
+        traceAction = "URGENT_ROTATE";
+        return await finalize(
           forceAskDecision(
             locale === "zh"
               ? `COMPACT_NOW: 主会话上下文已达 ${Math.round(tailSummary.claudeLatestInputTokens / 1000)}K（>=400K 熔断阈值），请立即执行 /compact 或新开会话。`
               : `COMPACT_NOW: Main session context reached ${Math.round(tailSummary.claudeLatestInputTokens / 1000)}K (>=400K circuit breaker); run /compact or start a new session immediately.`,
           ),
+          "MAIN_CRITICAL_BLOCK",
         );
       }
     }
@@ -745,30 +818,44 @@ export async function runHookGuardFormatted(
         nowMs,
         locale,
       });
+      traceAction = decision.action;
       if (!metrics.is_interactive && (metrics.current_input_tokens >= SUBAGENT_CRITICAL_TOKENS || decision.subagent_anomaly)) {
-        return finalize(
+        return await finalize(
           forceAskDecision(
             locale === "zh"
               ? `COMPACT_NOW: 子代理上下文已达 ${Math.round(metrics.current_input_tokens / 1000)}K（>=200K 熔断阈值），请立即收尾并向主代理汇报。`
               : `COMPACT_NOW: Subagent context reached ${Math.round(metrics.current_input_tokens / 1000)}K (>=200K circuit breaker); wrap up and report back immediately.`,
           ),
+          "SUBAGENT_CRITICAL_BLOCK",
+        );
+      }
+      if (!metrics.is_interactive && metrics.current_input_tokens >= SUBAGENT_WARNING_TOKENS) {
+        return await finalize(
+          forceAskDecision(
+            locale === "zh"
+              ? `SUBAGENT_BUDGET_WARN: 子代理上下文已达 ${Math.round(metrics.current_input_tokens / 1000)}K（>=150K 预警阈值），请收敛已获取结论并准备回传父会话。`
+              : `SUBAGENT_BUDGET_WARN: Subagent context reached ${Math.round(metrics.current_input_tokens / 1000)}K (>=150K warning threshold); converge findings and prepare to report back.`,
+          ),
+          "SUBAGENT_BUDGET_WARN",
         );
       }
       if (
         metrics.is_interactive &&
         metrics.current_input_tokens >= MAIN_SESSION_CRITICAL_TOKENS
       ) {
-        return finalize(
+        return await finalize(
           forceAskDecision(
             locale === "zh"
               ? `COMPACT_NOW: 主会话上下文已达 ${Math.round(metrics.current_input_tokens / 1000)}K（>=400K 熔断阈值），请立即执行 /compact 或新开会话。`
               : `COMPACT_NOW: Main session context reached ${Math.round(metrics.current_input_tokens / 1000)}K (>=400K circuit breaker); run /compact or start a new session immediately.`,
           ),
+          "MAIN_CRITICAL_BLOCK",
         );
       }
+      return await finalize(allowDecision(), decision.reason_code);
     }
 
-    return finalize(allowDecision());
+    return await finalize(allowDecision(), "GUARD_ALLOW");
   } catch {
     const decision = allowDecision();
     return {

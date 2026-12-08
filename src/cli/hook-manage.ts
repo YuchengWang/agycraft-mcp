@@ -176,6 +176,29 @@ export function findLocalDistIndexPath(argv1?: string): string | null {
   return null;
 }
 
+export function findLocalBinInPath(binName = "agycraft-mcp"): string | null {
+  const pathEnv = process.env.PATH ?? "";
+  for (const dir of pathEnv.split(":").filter(Boolean)) {
+    const candidate = join(dir, binName);
+    if (!candidate.includes("_npx") && existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+export function resolveLocalRunnerPrefix(argv1?: string): string | null {
+  const localDist = findLocalDistIndexPath(argv1);
+  if (localDist) {
+    return `${quoteIfNeeded(process.execPath)} ${quoteIfNeeded(localDist)}`;
+  }
+  const localBin = findLocalBinInPath("agycraft-mcp");
+  if (localBin) {
+    return quoteIfNeeded(localBin);
+  }
+  return null;
+}
+
 export function resolveHookCommand(options?: {
   kind?: HookKind;
   command?: string;
@@ -221,6 +244,13 @@ export function resolveHookCommand(options?: {
       !resolvedArgv.includes("_npx")
     ) {
       return `agycraft-mcp ${subcommand}${langSuffix}`;
+    }
+  }
+
+  if (options?.argv1 === undefined) {
+    const localRunner = resolveLocalRunnerPrefix(argv1);
+    if (localRunner) {
+      return `${localRunner} ${subcommand}${langSuffix}`;
     }
   }
 
