@@ -5,6 +5,19 @@ All notable changes to `agycraft-mcp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.4] - 2026-12-11
+
+### Added
+
+- **`upgrade` CLI Subcommand (`src/cli/upgrade.ts`, `src/index.ts`, `tests/upgrade.test.ts`)**: Added `agycraft-mcp upgrade [--dry-run] [--lang en|zh|auto] [--json]` to check the npm registry (with `status.json` snapshot fallback) and upgrade global `agycraft-mcp@latest` installations.
+- **Update Notice in `wrapped` Card (`src/cli/wrapped.ts`, `src/cli/doctor.ts`)**: Surfaced `update_available` in `runWrapped` / `formatWrappedReport` when `status.json` reports a newer `agycraft-mcp` release, and exported `loadCachedOrBundledStatusSnapshot`.
+- **Security & Privacy Policy (`SECURITY.md`)**: Added root `SECURITY.md` documenting supported versions, local-only privacy guarantees, and private vulnerability reporting via GitHub Security Advisories.
+
+### Changed
+
+- **Setup & Release Automation (`setup.md`, `.github/workflows/publish.yml`)**: Documented `agycraft-mcp upgrade --dry-run` and `npx --prefer-online` auto-update usage in `setup.md`; updated `publish.yml` to automatically publish to npm, Official MCP Registry, LobeHub Marketplace, and GitHub Releases on `main` merges when `package.json` introduces an unpublished version.
+- **Test Coverage**: Expanded test suite to **20/20** test files and **181/181** passing tests (`tests/upgrade.test.ts`).
+
 ## [0.4.3] - 2026-12-09
 
 ### Added

@@ -11,10 +11,11 @@ Complete installation, client registration, telemetry, and sandbox isolation gui
 npx -y agycraft-mcp@latest doctor
 npx -y agycraft-mcp@latest preflight
 
-# Or install globally
+# Or install globally (and upgrade anytime with `agycraft-mcp upgrade`)
 npm install -g agycraft-mcp
 agycraft-mcp doctor
 agycraft-mcp preflight
+agycraft-mcp upgrade --dry-run
 ```
 
 ## 2. Add to Antigravity CLI (`agy`), Gemini CLI (`gemini`), or JSON Config (`mcp_config.json` / `settings.json`)
@@ -43,6 +44,8 @@ gemini mcp add --scope project agycraft npx -y agycraft-mcp@latest
   }
 }
 ```
+
+> **Tip (Always-Fresh Auto-Update via `npx`)**: To force `npx` to check the npm registry for newer `@latest` releases on every client restart (falling back to local cache when offline), use `["-y", "--prefer-online", "agycraft-mcp@latest"]`.
 
 ## 3. Optional: View Non-Destructive Telemetry Setup Snippets
 

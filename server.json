@@ -6,12 +6,12 @@
     "url": "https://github.com/YuchengWang/agycraft-mcp",
     "source": "github"
   },
-  "version": "0.4.1",
+  "version": "0.4.4",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "agycraft-mcp",
-      "version": "0.4.1",
+      "version": "0.4.4",
       "transport": {
         "type": "stdio"
       }

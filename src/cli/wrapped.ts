@@ -1,9 +1,10 @@
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { resolveLocale, type SupportedLocale } from "../i18n.js";
+import { checkAgycraftUpdate, getPackageVersion } from "../paths.js";
 import type { CostSummaryWindow } from "../storage/rollups.js";
 import { getTraceDir } from "../utils/trace-logger.js";
-import { runDoctorCost } from "./doctor.js";
+import { loadCachedOrBundledStatusSnapshot, runDoctorCost } from "./doctor.js";
 
 export interface WrappedOptions {
   window?: CostSummaryWindow;
@@ -27,6 +28,10 @@ export interface WrappedReport {
   subagent_guard_blocks: number;
   compact_adopted_count: number;
   compact_tokens_dropped: number;
+  update_available?: {
+    current_version: string;
+    latest_version: string;
+  };
 }
 
 function windowToDays(window: CostSummaryWindow): number {
@@ -131,10 +136,14 @@ export async function runWrapped(options?: WrappedOptions): Promise<WrappedRepor
   const nowMs = options?.nowMs ?? Date.now();
   const traceDir = options?.traceDir ?? getTraceDir();
 
-  const [costReport, traceStats] = await Promise.all([
+  const [costReport, traceStats, statusSnap] = await Promise.all([
     runDoctorCost({ window }),
     collectTraceHighlights(traceDir, window, nowMs),
+    loadCachedOrBundledStatusSnapshot(),
   ]);
+  const updateNotice = statusSnap?.latest_versions
+    ? checkAgycraftUpdate(statusSnap.latest_versions, getPackageVersion())
+    : null;
 
   const totalUsd = costReport.auth_groups.reduce(
     (acc, g) => acc + g.estimated_total_usd,
@@ -172,6 +181,14 @@ export async function runWrapped(options?: WrappedOptions): Promise<WrappedRepor
     top_model_auth_mode: topRow?.auth_mode ?? null,
     top_model_usd: topRow ? Math.round(topRow.estimated_total_usd * 100) / 100 : 0,
     ...traceStats,
+    ...(updateNotice
+      ? {
+          update_available: {
+            current_version: updateNotice.current_version,
+            latest_version: updateNotice.latest_version,
+          },
+        }
+      : {}),
   };
 }
 
@@ -203,6 +220,13 @@ export function formatWrappedReport(report: WrappedReport): string {
   }
 
   lines.push("│ ──────────────────────────────────────────────────────────────");
+  if (report.update_available) {
+    lines.push(
+      isZh
+        ? `│ 💡 发现新版本: v${report.update_available.latest_version} (当前 v${report.update_available.current_version}) -> agycraft-mcp upgrade`
+        : `│ 💡 Update available: v${report.update_available.latest_version} (current v${report.update_available.current_version}) -> agycraft-mcp upgrade`,
+    );
+  }
   lines.push("│ Get yours: npx -y agycraft-mcp@latest wrapped");
   lines.push("╰───────────────────────────────────────────────────────────────");
   return lines.join("\n");

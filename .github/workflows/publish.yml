@@ -1,13 +1,15 @@
 name: Publish to npm & MCP Registry
 
 on:
+  push:
+    branches: [main]
   release:
     types: [published]
   workflow_dispatch:
 
 permissions:
   id-token: write
-  contents: read
+  contents: write
 
 jobs:
   publish:
@@ -16,23 +18,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-        with:
-          version: 10
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-          cache: "pnpm"
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Typecheck, test, and build
-        run: pnpm typecheck && pnpm test && pnpm build
-
       - name: Check if version already published to npm
         id: npm_check
         run: |
@@ -40,9 +25,32 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           if curl -sf "https://registry.npmjs.org/agycraft-mcp/${VERSION}" >/dev/null 2>&1; then
             echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "agycraft-mcp@${VERSION} is already published on npm."
           else
             echo "published=false" >> "$GITHUB_OUTPUT"
+            echo "agycraft-mcp@${VERSION} is not yet published on npm."
           fi
+
+      - name: Setup pnpm
+        if: steps.npm_check.outputs.published == 'false' || github.event_name != 'push'
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        if: steps.npm_check.outputs.published == 'false' || github.event_name != 'push'
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        if: steps.npm_check.outputs.published == 'false' || github.event_name != 'push'
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck, test, and build
+        if: steps.npm_check.outputs.published == 'false' || github.event_name != 'push'
+        run: pnpm typecheck && pnpm test && pnpm build
 
       - name: Upgrade npm CLI for OIDC Trusted Publishing
         if: steps.npm_check.outputs.published == 'false'
@@ -53,6 +61,7 @@ jobs:
         run: npm publish --provenance --access public
 
       - name: Wait for npm registry propagation
+        if: steps.npm_check.outputs.published == 'false' || github.event_name != 'push'
         run: |
           VERSION="${{ steps.npm_check.outputs.version }}"
           for i in $(seq 1 60); do
@@ -67,15 +76,18 @@ jobs:
           exit 1
 
       - name: Install mcp-publisher
+        if: steps.npm_check.outputs.published == 'false' || github.event_name != 'push'
         run: |
           curl -sL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher
 
       - name: Sync server.json version
+        if: steps.npm_check.outputs.published == 'false' || github.event_name != 'push'
         run: |
           VERSION="${{ steps.npm_check.outputs.version }}"
           jq --arg v "$VERSION" '.version = $v | .packages[0].version = $v' server.json > server.tmp && mv server.tmp server.json
 
       - name: Authenticate & Publish to Official MCP Registry
+        if: steps.npm_check.outputs.published == 'false' || github.event_name != 'push'
         run: |
           ./mcp-publisher login github-oidc
           for i in 1 2 3; do
@@ -91,6 +103,7 @@ jobs:
           exit 1
 
       - name: Sync & Publish to LobeHub Marketplace
+        if: steps.npm_check.outputs.published == 'false' || github.event_name != 'push'
         env:
           LOBEHUB_USER_CREDENTIALS: ${{ secrets.LOBEHUB_USER_CREDENTIALS }}
         run: |
@@ -103,3 +116,15 @@ jobs:
           chmod 600 "$HOME/.lobehub-market/user-credentials.json"
           npx -y @lobehub/market-cli plugin init --force --stdio "node dist/index.js"
           npx -y @lobehub/market-cli plugin update
+
+      - name: Create GitHub Release
+        if: github.event_name != 'release' && steps.npm_check.outputs.published == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${{ steps.npm_check.outputs.version }}"
+          if gh release view "v${VERSION}" >/dev/null 2>&1; then
+            echo "GitHub release v${VERSION} already exists; skipping."
+          else
+            gh release create "v${VERSION}" --target "$GITHUB_SHA" --title "v${VERSION}" --generate-notes
+          fi

@@ -40,6 +40,7 @@ import {
   runTraceSummary,
 } from "./cli/trace-summary.js";
 import { formatWrappedReport, runWrapped } from "./cli/wrapped.js";
+import { runUpgrade } from "./cli/upgrade.js";
 import { clearLocalData } from "./cli/clear-local-data.js";
 import { appendUsageRecord } from "./collectors/agy-hook.js";
 import { startStdioServer } from "./server.js";
@@ -154,6 +155,8 @@ function printHelp(): void {
       "                                 Summarize agycraft + agy-fast traces and token usage vs baseline",
       "  agycraft-mcp wrapped [--window 5h|24h|7d] [--lang en|zh|auto] [--json]",
       "                                 Print a privacy-safe, shareable AI coding stats card",
+      "  agycraft-mcp upgrade [--dry-run] [--lang en|zh|auto] [--json]",
+      "                                 Check npm registry and upgrade global agycraft-mcp@latest",
       "  agycraft-mcp setup             Print non-destructive, opt-in AGY / Gemini CLI setup snippets",
       "  agycraft-mcp record            Read hook JSON from stdin and append strictly whitelisted numeric metrics",
       "  agycraft-mcp clear-local-data  Safely delete ~/.config/agycraft/usage.jsonl and cache",
@@ -798,6 +801,41 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         console.log(JSON.stringify(report, null, 2));
       } else {
         console.log(formatWrappedReport(report));
+      }
+      return;
+    }
+
+    case "upgrade": {
+      if (restArgv.includes("--help") || restArgv.includes("-h")) {
+        console.log(
+          [
+            "agycraft-mcp upgrade — Check npm registry and upgrade global agycraft-mcp@latest",
+            "",
+            "Usage:",
+            "  agycraft-mcp upgrade [--dry-run] [--lang en|zh|auto] [--json]",
+            "",
+            "Options:",
+            "  --dry-run        Check for updates without running npm install -g",
+            "  --lang <lang>    Output language: en, zh, or auto",
+            "  --json           Output structured JSON",
+          ].join("\n"),
+        );
+        return;
+      }
+
+      const asJson = restArgv.includes("--json");
+      const dryRun = restArgv.includes("--dry-run");
+      const result = await runUpgrade({
+        dryRun,
+        ...(langArg ? { lang: langArg } : {}),
+      });
+      if (asJson) {
+        console.log(JSON.stringify(result, null, 2));
+      } else {
+        console.log(result.message);
+      }
+      if (result.status === "check_failed") {
+        process.exitCode = 1;
       }
       return;
     }
