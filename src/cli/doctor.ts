@@ -191,7 +191,7 @@ async function loadOfflineModelsSnapshot(
   }
 }
 
-async function loadCachedOrBundledStatusSnapshot(
+export async function loadCachedOrBundledStatusSnapshot(
   cacheDir?: string,
   snapshotsDir?: string,
 ): Promise<StatusSnapshot | null> {
