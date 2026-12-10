@@ -15,6 +15,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: develop
 
       - name: Fetch latest snapshots from modelcraft-data
         id: sync
@@ -108,6 +110,7 @@ jobs:
           body: |
             Automated daily sync of bundled offline fallback snapshots from `YuchengWang/modelcraft-data`.
           branch: chore/sync-snapshots
+          base: develop
           delete-branch: true
           add-paths: |
             snapshots/*.json

@@ -5,6 +5,13 @@ All notable changes to `agycraft-mcp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.5] - 2026-12-11
+
+### Changed
+
+- **Bundled Multi-Platform Model Catalog (`snapshots/models.json`)**: Synced bundled offline fallback snapshots to `catalog_revision: 3` (**78** models across `google` 17, `anthropic` 20, and `openai` 41), incorporating newly discovered OpenAI/Codex and Anthropic models with LiteLLM community pricing references and updated `fallback_pricing` rules.
+- **Snapshot Sync & Release Workflow (`.github/workflows/sync-snapshots.yml`, `CONTRIBUTING.md`)**: Targeted automated daily `sync-snapshots` PRs at `develop` instead of `main`, and documented the `develop -> main` release process in `CONTRIBUTING.md`.
+
 ## [0.4.4] - 2026-12-11
 
 ### Added

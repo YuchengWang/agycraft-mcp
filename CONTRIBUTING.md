@@ -73,7 +73,20 @@ All contributions must preserve the core privacy and safety guarantees verified 
 ## Pull Request Process
 
 1. For major new collectors or architectural changes, open a thread in **[GitHub Discussions](https://github.com/YuchengWang/agycraft-mcp/discussions)** first to align on the design.
-2. Fork the repository and create a branch from `main`.
+2. Fork the repository and create a branch from `develop`.
 3. Add or update unit/integration tests under `tests/` (never commit real host logs or fixtures containing secrets/paths).
 4. Ensure `pnpm typecheck && pnpm test && pnpm build` pass with zero errors.
-5. Open a pull request against `main` describing what changed and how it was verified; automated CI and CodeQL checks will run on your PR.
+5. Open a pull request against `develop` describing what changed and how it was verified; automated CI and CodeQL checks will run on your PR.
+
+## Release Process
+
+`main` is a protected release branch, while `develop` is the active integration branch:
+
+1. **Develop & Sync on `develop`**: Land all feature work, documentation updates, workflow changes, and automated `sync-snapshots` PRs on `develop` first. Do **not** bump `package.json` `version` until the release scope is ready.
+2. **Pre-Release Freeze (`develop`)**:
+   - Confirm all intended changes and snapshots are merged into `develop`.
+   - Bump `version` in `package.json` and `server.json`, and add the release notes entry in `CHANGELOG.md`.
+   - Verify locally with `pnpm typecheck && pnpm test && pnpm build`.
+3. **Merge to `main` to Publish**:
+   - Open a PR from `develop` into `main` and wait for required status checks (`verify` and `Analyze (javascript-typescript)`) to pass.
+   - Merging to `main` triggers `.github/workflows/publish.yml`: if the version in `package.json` is not yet published on npm, it automatically publishes to npm (OIDC provenance), Official MCP Registry, LobeHub Marketplace, and creates the corresponding GitHub Release. (Merges without a version bump safely skip publishing.)
