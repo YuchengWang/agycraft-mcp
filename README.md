@@ -1,7 +1,7 @@
 # agycraft-mcp
 
 [![npm version](https://img.shields.io/npm/v/agycraft-mcp)](https://www.npmjs.com/package/agycraft-mcp) [![npm downloads](https://img.shields.io/npm/dm/agycraft-mcp)](https://www.npmjs.com/package/agycraft-mcp) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![GitHub Discussions](https://img.shields.io/github/discussions/YuchengWang/agycraft-mcp)](https://github.com/YuchengWang/agycraft-mcp/discussions)<br>
-[![Agycraft MCP on mcprush](https://mcprush.com/badge/agycraft-mcp/score.svg)](https://mcprush.com/to/agycraft-mcp?ref=badge) [![Glama](https://img.shields.io/badge/Glama-MCP_Directory-6366f1)](https://glama.ai/mcp/servers/YuchengWang/agycraft-mcp) [![LobeHub MCP](https://lobehub.com/badge/mcp/yuchengwang-agycraft-mcp)](https://lobehub.com/mcp/yuchengwang-agycraft-mcp) [![io.github.YuchengWang/agycraft-mcp sur L’Agora](https://lagora.dev/badge/io.github.yuchengwang/agycraft-mcp.svg)](https://lagora.dev/fiche/io.github.yuchengwang/agycraft-mcp)
+[![Agycraft MCP on mcprush](https://mcprush.com/badge/agycraft-mcp/score.svg)](https://mcprush.com/to/agycraft-mcp?ref=badge) [![Glama](https://img.shields.io/badge/Glama-MCP_Directory-6366f1)](https://glama.ai/mcp/servers/YuchengWang/agycraft-mcp) [![LobeHub MCP](https://lobehub.com/badge/mcp/yuchengwang-agycraft-mcp)](https://lobehub.com/mcp/yuchengwang-agycraft-mcp) [![io.github.YuchengWang/agycraft-mcp sur L’Agora](https://lagora.dev/badge/io.github.yuchengwang/agycraft-mcp.svg)](https://lagora.dev/fiche/io.github.yuchengwang/agycraft-mcp) [![M8ven Score](https://m8ven.ai/badge/mcp/yuchengwang/agycraft-mcp)](https://m8ven.ai/mcp/yuchengwang/agycraft-mcp?s=readme)
 
 Privacy-first local MCP server, runtime circuit breaker & offline CLI doctor for AI coding agents — Layer 2 of the [ModelCraft 4-Layer MCP Suite](https://modelcraft.dev/mcp/#agycraft-mcp). Available on [npm](https://www.npmjs.com/package/agycraft-mcp), [GitHub](https://github.com/YuchengWang/agycraft-mcp), Official MCP Registry (`io.github.YuchengWang/agycraft-mcp`), [Glama](https://glama.ai/mcp/servers/YuchengWang/agycraft-mcp), [LobeHub](https://lobehub.com/mcp/yuchengwang-agycraft-mcp), [MCPRush](https://mcprush.com/yuchengwang/agycraft-mcp), and [L'Agora](https://lagora.dev/fiche/io.github.yuchengwang/agycraft-mcp).
 
@@ -77,6 +77,8 @@ agycraft doctor — Offline Preflight & Cost Audit (Zero Data Upload)
 3. **Zero Credential Inspection**: Credential files (`oauth_creds.json`, `application_default_credentials.json`) are checked via `existsSync` only — never read, parsed, or logged.
 4. **One-Way Read-Only Snapshots**: Only performs parameterless `GET` requests to public static JSON snapshots (`jsDelivr -> GitHub Pages -> GitHub Raw` fallback, configurable via `AGYCRAFT_DATA_URL`) with bundled offline fallbacks in `snapshots/`.
 5. **Zero Native Dependencies**: Pure TypeScript/JavaScript for Node 20+ (Node 22+ LTS recommended) — no native C++ build steps.
+
+See [PRIVACY.md](PRIVACY.md) and [SECURITY.md](SECURITY.md) for full details on local data inspected, read-only snapshot endpoints, and vulnerability reporting.
 
 ## Quick Start
 

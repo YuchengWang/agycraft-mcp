@@ -882,4 +882,71 @@ describe("MCP Server (5 tools end-to-end)", () => {
     expect(json).toHaveProperty("rules_hygiene");
     expect(json).not.toHaveProperty("global_servers");
   });
+
+  it("exposes accurate MCP annotations on all 6 registered tools", async () => {
+    const listed = await client.listTools();
+    const byName = new Map(listed.tools.map((t) => [t.name, t.annotations]));
+
+    const expectedOpenWorldTrue = {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    };
+
+    for (const toolName of [
+      "analyze_token_usage",
+      "get_saving_recommendations",
+      "diagnose_error",
+      "lookup_model_guide",
+      "get_ecosystem_status",
+    ]) {
+      expect(byName.get(toolName)).toEqual(expectedOpenWorldTrue);
+    }
+
+    expect(byName.get("audit_environment")).toEqual({
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    });
+  });
+
+  it("returns structured isError JSON when a tool handler catches an unexpected error", async () => {
+    const failingSnapshotClient = {
+      get: async () => {
+        throw new Error("simulated snapshot failure");
+      },
+    } as unknown as SnapshotClient;
+
+    const failingServer = createAgycraftServer({
+      snapshotClient: failingSnapshotClient,
+      usageLogPath: join(tempDir, "usage.jsonl"),
+      geminiOtelPath: join(tempDir, "nonexistent-otel.jsonl"),
+    });
+
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    const errClient = new Client({ name: "err-test-client", version: "0.1.0" });
+    await Promise.all([failingServer.connect(st), errClient.connect(ct)]);
+    try {
+      for (const [name, args] of [
+        ["analyze_token_usage", { window: "5h" }],
+        ["get_saving_recommendations", { window: "24h" }],
+        ["diagnose_error", { error_text: "429 RESOURCE_EXHAUSTED" }],
+        ["lookup_model_guide", { model_id: "neon" }],
+        ["get_ecosystem_status", {}],
+      ] as const) {
+        const res = await errClient.callTool({ name, arguments: args });
+        expect(res.isError).toBe(true);
+        const payload = JSON.parse((res.content as Array<{ text: string }>)[0]!.text);
+        expect(payload).toEqual({
+          error: true,
+          tool: name,
+          message: "simulated snapshot failure",
+        });
+      }
+    } finally {
+      await errClient.close();
+    }
+  });
 });

@@ -5,6 +5,18 @@ All notable changes to `agycraft-mcp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **MCP Tool `annotations` (`src/server.ts`, `tests/server.test.ts`)**: Added standard MCP behavioral annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) to all 6 registered tools (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true` across all 6; `openWorldHint: true` for the 5 snapshot-backed tools and `openWorldHint: false` for the 100% local `audit_environment` tool).
+- **Explicit Tool Error Handling (`src/server.ts`, `tests/server.test.ts`)**: Added `toToolErrorResult` and `try / catch` blocks across all 6 MCP tool handlers to return structured `isError: true` JSON payloads on unexpected failures.
+- **Privacy Policy & M8ven Badge (`PRIVACY.md`, `README.md`)**: Added root `PRIVACY.md` documenting local read-only directories, credential/whitelist protections, and public snapshot endpoints; linked `PRIVACY.md` and added the M8ven badge in `README.md`.
+
+### Changed
+
+- **Unified `server.registerTool` Registration (`src/server.ts`)**: Migrated the first 5 MCP tools from deprecated `server.tool(...)` overloads to `server.registerTool(...)` for consistency with `audit_environment`.
+
 ## [0.4.5] - 2026-12-11
 
 ### Changed
