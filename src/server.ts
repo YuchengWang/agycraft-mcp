@@ -282,6 +282,27 @@ function buildPollingWasteSummary(meta: TranscriptStructuralMeta | null) {
   };
 }
 
+function toToolErrorResult(toolName: string, error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text: JSON.stringify(
+          {
+            error: true,
+            tool: toolName,
+            message,
+          },
+          null,
+          2,
+        ),
+      },
+    ],
+    isError: true,
+  };
+}
+
 export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
   const client = deps.snapshotClient ?? new SnapshotClient();
 
@@ -291,53 +312,63 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
   });
 
   // 1. analyze_token_usage
-  server.tool(
+  server.registerTool(
     "analyze_token_usage",
-    "Measure local token consumption, KV cache hit rate, shadow USD cost, session-kind attribution (parent, user_subagent, agy_monitor_sonar, agy_monitor_flash_lite, agy_checkpoint), and optional time-series rollups across AGY, Claude Code, Codex CLI, and Gemini CLI. Use this tool when you need raw usage metrics or time-series breakdowns; use `get_saving_recommendations` instead when you want optimization advice or runaway loop detection. 100% local numeric metadata only.",
     {
-      window: z
-        .enum(["5h", "24h", "7d", "30d", "all"])
-        .default("5h")
-        .describe("Time window to aggregate ('5h' for rolling quota window, '24h', '7d', '30d', or 'all')."),
-      granularity: z
-        .enum(["summary", "hourly", "daily", "weekly", "monthly"])
-        .default("summary")
-        .describe("Output aggregation level: 'summary' for totals/breakdowns, or 'hourly'/'daily'/'weekly'/'monthly' for time-series buckets."),
-      timezone: z
-        .string()
-        .optional()
-        .describe("IANA timezone for time-series bucketing (default: UTC)."),
-      max_buckets: z
-        .number()
-        .int()
-        .min(1)
-        .max(90)
-        .default(31)
-        .describe("Maximum number of time-series buckets to return (1..90, default: 31)."),
-      product: z
-        .enum(["agy", "gemini-cli", "claude-code", "codex", "all"])
-        .default("all")
-        .describe("Filter usage records by AI coding client ('agy', 'gemini-cli', 'claude-code', 'codex', or 'all')."),
-      scope: z
-        .enum(["global", "project"])
-        .default("global")
-        .describe("Filter scope: 'global' across all workspaces or 'project' scoped to workspace_dir."),
-      workspace_dir: z
-        .string()
-        .optional()
-        .describe(
-          "Workspace directory for project-scoped filtering (defaults to process.cwd() when scope='project'; hashed locally and never returned).",
-        ),
-      auth_mode: z
-        .string()
-        .default("all")
-        .describe("Optional auth channel filter ('all', 'google_oauth', 'gcp_vertex_adc', 'gcp_adc', 'gemini_api_key', 'vertex_express_key', 'unknown', or any registered channel_id)."),
-      lang: z
-        .enum(["en", "zh", "auto"])
-        .default("auto")
-        .describe("Output language ('en', 'zh', or 'auto' from AGYCRAFT_LANG / system locale)."),
+      description:
+        "Measure local token consumption, KV cache hit rate, shadow USD cost, session-kind attribution (parent, user_subagent, agy_monitor_sonar, agy_monitor_flash_lite, agy_checkpoint), and optional time-series rollups across AGY, Claude Code, Codex CLI, and Gemini CLI. Use this tool when you need raw usage metrics or time-series breakdowns; use `get_saving_recommendations` instead when you want optimization advice or runaway loop detection. 100% local numeric metadata only.",
+      inputSchema: {
+        window: z
+          .enum(["5h", "24h", "7d", "30d", "all"])
+          .default("5h")
+          .describe("Time window to aggregate ('5h' for rolling quota window, '24h', '7d', '30d', or 'all')."),
+        granularity: z
+          .enum(["summary", "hourly", "daily", "weekly", "monthly"])
+          .default("summary")
+          .describe("Output aggregation level: 'summary' for totals/breakdowns, or 'hourly'/'daily'/'weekly'/'monthly' for time-series buckets."),
+        timezone: z
+          .string()
+          .optional()
+          .describe("IANA timezone for time-series bucketing (default: UTC)."),
+        max_buckets: z
+          .number()
+          .int()
+          .min(1)
+          .max(90)
+          .default(31)
+          .describe("Maximum number of time-series buckets to return (1..90, default: 31)."),
+        product: z
+          .enum(["agy", "gemini-cli", "claude-code", "codex", "all"])
+          .default("all")
+          .describe("Filter usage records by AI coding client ('agy', 'gemini-cli', 'claude-code', 'codex', or 'all')."),
+        scope: z
+          .enum(["global", "project"])
+          .default("global")
+          .describe("Filter scope: 'global' across all workspaces or 'project' scoped to workspace_dir."),
+        workspace_dir: z
+          .string()
+          .optional()
+          .describe(
+            "Workspace directory for project-scoped filtering (defaults to process.cwd() when scope='project'; hashed locally and never returned).",
+          ),
+        auth_mode: z
+          .string()
+          .default("all")
+          .describe("Optional auth channel filter ('all', 'google_oauth', 'gcp_vertex_adc', 'gcp_adc', 'gemini_api_key', 'vertex_express_key', 'unknown', or any registered channel_id)."),
+        lang: z
+          .enum(["en", "zh", "auto"])
+          .default("auto")
+          .describe("Output language ('en', 'zh', or 'auto' from AGYCRAFT_LANG / system locale)."),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
     },
     async ({ window, granularity, timezone, max_buckets, product, scope, workspace_dir, auth_mode, lang }) => {
+      try {
       const locale = resolveLocale(lang, process.env);
       const effectiveLocale = lang === "auto" && deps.defaultLang ? resolveLocale(deps.defaultLang, process.env) : locale;
       const [modelsSnap, channelsSnap, projectHash] = await Promise.all([
@@ -528,50 +559,63 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
           },
         ],
       };
+      } catch (error) {
+        return toToolErrorResult("analyze_token_usage", error);
+      }
     },
   );
 
   // 2. get_saving_recommendations
-  server.tool(
+  server.registerTool(
     "get_saving_recommendations",
-    "Generate actionable quota-saving prescriptions and behavior summaries from local historical metrics and optional structural transcript metadata. Focuses on diagnosing quota-burning antipatterns (long-session snowball, heavy model mismatch, Thinking downgrade opportunity, KV cache inefficiency, peak burst 429s, autonomous failure loops, subagent model/context bloat, and Sonar background spend spikes) with concrete cost-reduction advice and estimated savings. Boundary: unlike analyze_token_usage (which returns raw/aggregated token counts and time-series rollups), this tool focuses on prescriptive diagnostics and savings attribution. Returns healthy, recommendations, behavior_summary, executive_summary, locale, and transcript_structure.",
     {
-      window: z
-        .enum(["24h", "7d"])
-        .default("24h")
-        .describe("Lookback time window for antipattern analysis ('24h' or '7d', default: '24h')."),
-      scope: z
-        .enum(["global", "project"])
-        .default("global")
-        .describe("Aggregation scope: 'global' across all local workspaces or 'project' filtered to workspace_dir (default: 'global')."),
-      transcript_path: z
-        .string()
-        .optional()
-        .describe("Optional local transcript.jsonl path for structural step/loop counting only (auto-discovers latest AGY transcript if omitted; never reads prompt/content)."),
-      loopThreshold: z
-        .number()
-        .int()
-        .positive()
-        .default(4)
-        .describe("Consecutive tool-failure streak threshold for autonomous infinite-loop detection (positive integer, default: 4)."),
-      workspace_dir: z
-        .string()
-        .optional()
-        .describe("Optional workspace directory path for .geminiignore check and project-scoped filtering (defaults to process.cwd() when scope='project'; hashed locally and never returned)."),
-      timezone: z
-        .string()
-        .optional()
-        .describe("IANA timezone for peak_hours bucketing, e.g. 'Asia/Shanghai' or 'America/Los_Angeles' (default: UTC)."),
-      auth_mode: z
-        .string()
-        .default("auto")
-        .describe("Optional auth channel filter ('auto' uses detected active channel, 'all', 'google_oauth', 'gcp_vertex_adc', 'gcp_adc', 'gemini_api_key', 'vertex_express_key', or any registered channel_id; default: 'auto')."),
-      lang: z
-        .enum(["en", "zh", "auto"])
-        .default("auto")
-        .describe("Output language ('en', 'zh', or 'auto' from AGYCRAFT_LANG / system locale; default: 'auto')."),
+      description:
+        "Generate actionable quota-saving prescriptions and behavior summaries from local historical metrics and optional structural transcript metadata. Focuses on diagnosing quota-burning antipatterns (long-session snowball, heavy model mismatch, Thinking downgrade opportunity, KV cache inefficiency, peak burst 429s, autonomous failure loops, subagent model/context bloat, and Sonar background spend spikes) with concrete cost-reduction advice and estimated savings. Boundary: unlike analyze_token_usage (which returns raw/aggregated token counts and time-series rollups), this tool focuses on prescriptive diagnostics and savings attribution. Returns healthy, recommendations, behavior_summary, executive_summary, locale, and transcript_structure.",
+      inputSchema: {
+        window: z
+          .enum(["24h", "7d"])
+          .default("24h")
+          .describe("Lookback time window for antipattern analysis ('24h' or '7d', default: '24h')."),
+        scope: z
+          .enum(["global", "project"])
+          .default("global")
+          .describe("Aggregation scope: 'global' across all local workspaces or 'project' filtered to workspace_dir (default: 'global')."),
+        transcript_path: z
+          .string()
+          .optional()
+          .describe("Optional local transcript.jsonl path for structural step/loop counting only (auto-discovers latest AGY transcript if omitted; never reads prompt/content)."),
+        loopThreshold: z
+          .number()
+          .int()
+          .positive()
+          .default(4)
+          .describe("Consecutive tool-failure streak threshold for autonomous infinite-loop detection (positive integer, default: 4)."),
+        workspace_dir: z
+          .string()
+          .optional()
+          .describe("Optional workspace directory path for .geminiignore check and project-scoped filtering (defaults to process.cwd() when scope='project'; hashed locally and never returned)."),
+        timezone: z
+          .string()
+          .optional()
+          .describe("IANA timezone for peak_hours bucketing, e.g. 'Asia/Shanghai' or 'America/Los_Angeles' (default: UTC)."),
+        auth_mode: z
+          .string()
+          .default("auto")
+          .describe("Optional auth channel filter ('auto' uses detected active channel, 'all', 'google_oauth', 'gcp_vertex_adc', 'gcp_adc', 'gemini_api_key', 'vertex_express_key', or any registered channel_id; default: 'auto')."),
+        lang: z
+          .enum(["en", "zh", "auto"])
+          .default("auto")
+          .describe("Output language ('en', 'zh', or 'auto' from AGYCRAFT_LANG / system locale; default: 'auto')."),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
     },
     async ({ window, scope, transcript_path, loopThreshold, workspace_dir, timezone, auth_mode, lang }) => {
+      try {
       const effectiveLocale =
         lang === "auto" && deps.defaultLang
           ? resolveLocale(deps.defaultLang, process.env)
@@ -664,36 +708,49 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
           },
         ],
       };
+      } catch (error) {
+        return toToolErrorResult("get_saving_recommendations", error);
+      }
     },
   );
 
   // 3. diagnose_error
-  server.tool(
+  server.registerTool(
     "diagnose_error",
-    "Diagnose Antigravity (AGY), Gemini CLI, Vertex AI, and LLM API errors across 5 fault domains (quota/429, auth/403, capacity/503-504, MCP transport, network/SSL) plus Structured Output & Function Calling protocol issues. Cross-references local usage & upstream status to return root cause, copyable fix commands, verification steps, don't-dos, and a ModelCraft Deep Link. Use only for LLM/API/MCP/GCP runtime errors (not general application syntax or unit-test failures).",
     {
-      error_text: z
-        .string()
-        .min(1)
-        .describe("Raw error message, HTTP status/stack trace, or JSON error payload (e.g. '429 RESOURCE_EXHAUSTED' or 'UNABLE_TO_VERIFY_LEAF_SIGNATURE')."),
-      product: z
-        .enum(["agy", "cli", "api", "web"])
-        .optional()
-        .describe("Optional client surface where the error occurred ('agy' for Antigravity, 'cli' for Gemini CLI, 'api' for direct SDK/REST, 'web' for console)."),
-      doctor_summary: z
-        .string()
-        .optional()
-        .describe("Optional JSON or text summary from `agycraft-mcp doctor` to enrich local environment attribution."),
-      auth_mode: z
-        .string()
-        .default("auto")
-        .describe("Optional auth channel hint ('auto' to infer from local environment, or explicit 'google_oauth', 'gcp_vertex_adc', 'gcp_adc', 'gemini_api_key', 'vertex_express_key', or any registered channel_id)."),
-      lang: z
-        .enum(["en", "zh", "auto"])
-        .default("auto")
-        .describe("Output language ('en', 'zh', or 'auto' from AGYCRAFT_LANG / system locale)."),
+      description:
+        "Diagnose Antigravity (AGY), Gemini CLI, Vertex AI, and LLM API errors across 5 fault domains (quota/429, auth/403, capacity/503-504, MCP transport, network/SSL) plus Structured Output & Function Calling protocol issues. Cross-references local usage & upstream status to return root cause, copyable fix commands, verification steps, don't-dos, and a ModelCraft Deep Link. Use only for LLM/API/MCP/GCP runtime errors (not general application syntax or unit-test failures).",
+      inputSchema: {
+        error_text: z
+          .string()
+          .min(1)
+          .describe("Raw error message, HTTP status/stack trace, or JSON error payload (e.g. '429 RESOURCE_EXHAUSTED' or 'UNABLE_TO_VERIFY_LEAF_SIGNATURE')."),
+        product: z
+          .enum(["agy", "cli", "api", "web"])
+          .optional()
+          .describe("Optional client surface where the error occurred ('agy' for Antigravity, 'cli' for Gemini CLI, 'api' for direct SDK/REST, 'web' for console)."),
+        doctor_summary: z
+          .string()
+          .optional()
+          .describe("Optional JSON or text summary from `agycraft-mcp doctor` to enrich local environment attribution."),
+        auth_mode: z
+          .string()
+          .default("auto")
+          .describe("Optional auth channel hint ('auto' to infer from local environment, or explicit 'google_oauth', 'gcp_vertex_adc', 'gcp_adc', 'gemini_api_key', 'vertex_express_key', or any registered channel_id)."),
+        lang: z
+          .enum(["en", "zh", "auto"])
+          .default("auto")
+          .describe("Output language ('en', 'zh', or 'auto' from AGYCRAFT_LANG / system locale)."),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
     },
     async ({ error_text, product, auth_mode, lang }) => {
+      try {
       const effectiveLocale =
         lang === "auto" && deps.defaultLang
           ? resolveLocale(deps.defaultLang, process.env)
@@ -754,44 +811,57 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
           },
         ],
       };
+      } catch (error) {
+        return toToolErrorResult("diagnose_error", error);
+      }
     },
   );
 
   // 4. lookup_model_guide
-  server.tool(
+  server.registerTool(
     "lookup_model_guide",
-    "Look up curated Gemini, Antigravity, and Anthropic model profiles, check deprecation/sunset status and shared-bucket cost tiers, and get Orchestrator + Worker model pairings for a task. Returns matching `models[]` (specs, `best_for`, `lifecycle`, `quota_profile`), `orchestrator_recipes`, `deprecation_warnings`, and optional `chronicle` release history. Note: `model_id` takes precedence over `task`; omit both to list all models for the selected `provider`. Use `get_ecosystem_status` instead for live upstream outages or quota reset countdowns, and `analyze_token_usage` for actual local spend.",
     {
-      task: z
-        .string()
-        .optional()
-        .describe(
-          "Task intent used to rank top 3 active models when `model_id` is omitted (e.g. 'architecture', 'planning', 'multi-file refactor', 'fast edit', 'batch'). Ignored if `model_id` is provided.",
-        ),
-      model_id: z
-        .string()
-        .optional()
-        .describe(
-          "Exact or partial model id, api_model_id, alias, or codename to look up (e.g. 'neon', 'hydrogen', 'argon', 'gemini-3.8-flash'). Takes precedence over `task`.",
-        ),
-      provider: z
-        .enum(["google", "antigravity", "anthropic", "all"])
-        .default("all")
-        .describe(
-          "Filter results by provider or product availability: 'google', 'antigravity', 'anthropic', or 'all' (default).",
-        ),
-      include_history: z
-        .boolean()
-        .default(false)
-        .describe(
-          "When true, attach official model release and deprecation `chronicle` entries (default: false).",
-        ),
-      lang: z
-        .enum(["en", "zh", "auto"])
-        .default("auto")
-        .describe("Output language: 'en', 'zh', or 'auto' (default, resolves from AGYCRAFT_LANG / system locale)."),
+      description:
+        "Look up curated Gemini, Antigravity, and Anthropic model profiles, check deprecation/sunset status and shared-bucket cost tiers, and get Orchestrator + Worker model pairings for a task. Returns matching `models[]` (specs, `best_for`, `lifecycle`, `quota_profile`), `orchestrator_recipes`, `deprecation_warnings`, and optional `chronicle` release history. Note: `model_id` takes precedence over `task`; omit both to list all models for the selected `provider`. Use `get_ecosystem_status` instead for live upstream outages or quota reset countdowns, and `analyze_token_usage` for actual local spend.",
+      inputSchema: {
+        task: z
+          .string()
+          .optional()
+          .describe(
+            "Task intent used to rank top 3 active models when `model_id` is omitted (e.g. 'architecture', 'planning', 'multi-file refactor', 'fast edit', 'batch'). Ignored if `model_id` is provided.",
+          ),
+        model_id: z
+          .string()
+          .optional()
+          .describe(
+            "Exact or partial model id, api_model_id, alias, or codename to look up (e.g. 'neon', 'hydrogen', 'argon', 'gemini-3.8-flash'). Takes precedence over `task`.",
+          ),
+        provider: z
+          .enum(["google", "antigravity", "anthropic", "all"])
+          .default("all")
+          .describe(
+            "Filter results by provider or product availability: 'google', 'antigravity', 'anthropic', or 'all' (default).",
+          ),
+        include_history: z
+          .boolean()
+          .default(false)
+          .describe(
+            "When true, attach official model release and deprecation `chronicle` entries (default: false).",
+          ),
+        lang: z
+          .enum(["en", "zh", "auto"])
+          .default("auto")
+          .describe("Output language: 'en', 'zh', or 'auto' (default, resolves from AGYCRAFT_LANG / system locale)."),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
     },
     async ({ task, model_id, provider, include_history, lang }) => {
+      try {
       const effectiveLocale =
         lang === "auto" && deps.defaultLang
           ? resolveLocale(deps.defaultLang, process.env)
@@ -901,46 +971,59 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
           },
         ],
       };
+      } catch (error) {
+        return toToolErrorResult("lookup_model_guide", error);
+      }
     },
   );
 
   // 5. get_ecosystem_status
-  server.tool(
+  server.registerTool(
     "get_ecosystem_status",
-    "Query upstream Google / Antigravity (AGY) / Gemini service health, recent official release updates, quota reset rules, current agycraft-mcp CLI version, local PT midnight + 5h/7d rolling reset countdowns, and active local auth channel overview. Boundary: does NOT compute detailed token consumption breakdowns (use analyze_token_usage) and does NOT diagnose specific error strings (use diagnose_error). Returns overall_status, surfaces, active_incidents, current_version, update_notice (if an update is available), latest_versions, auth_context, countdown, quota_rules, plans, recent_updates, data_mode, and session_count.",
     {
-      plan: z
-        .enum(["free", "pro", "ultra"])
-        .optional()
-        .describe("Optional subscription tier filter for returned quota rules and plan limits ('free', 'pro', or 'ultra'; returns all plans if omitted)."),
-      product: z
-        .enum(["agy", "cli", "api", "web"])
-        .optional()
-        .describe("Optional product filter for recent official updates ('agy', 'cli', 'api', or 'web'; returns all products if omitted)."),
-      timezone: z
-        .string()
-        .optional()
-        .describe("IANA timezone for local reset countdown formatting, e.g. 'Asia/Shanghai' or 'America/Los_Angeles' (default: UTC)."),
-      scope: z
-        .enum(["global", "project"])
-        .default("global")
-        .describe("Local session/countdown scope: 'global' across all workspaces or 'project' filtered to workspace_dir (default: 'global')."),
-      workspace_dir: z
-        .string()
-        .optional()
-        .describe(
-          "Workspace directory for project-scoped countdown filtering (defaults to process.cwd() when scope='project'; hashed locally and never returned).",
-        ),
-      auth_mode: z
-        .string()
-        .default("all")
-        .describe("Optional auth channel filter for local session/countdown calculation ('all', 'google_oauth', 'gcp_vertex_adc', 'gcp_adc', 'gemini_api_key', 'vertex_express_key', 'unknown', or any registered channel_id; default: 'all')."),
-      lang: z
-        .enum(["en", "zh", "auto"])
-        .default("auto")
-        .describe("Output language ('en', 'zh', or 'auto' from AGYCRAFT_LANG / system locale; default: 'auto')."),
+      description:
+        "Query upstream Google / Antigravity (AGY) / Gemini service health, recent official release updates, quota reset rules, current agycraft-mcp CLI version, local PT midnight + 5h/7d rolling reset countdowns, and active local auth channel overview. Boundary: does NOT compute detailed token consumption breakdowns (use analyze_token_usage) and does NOT diagnose specific error strings (use diagnose_error). Returns overall_status, surfaces, active_incidents, current_version, update_notice (if an update is available), latest_versions, auth_context, countdown, quota_rules, plans, recent_updates, data_mode, and session_count.",
+      inputSchema: {
+        plan: z
+          .enum(["free", "pro", "ultra"])
+          .optional()
+          .describe("Optional subscription tier filter for returned quota rules and plan limits ('free', 'pro', or 'ultra'; returns all plans if omitted)."),
+        product: z
+          .enum(["agy", "cli", "api", "web"])
+          .optional()
+          .describe("Optional product filter for recent official updates ('agy', 'cli', 'api', or 'web'; returns all products if omitted)."),
+        timezone: z
+          .string()
+          .optional()
+          .describe("IANA timezone for local reset countdown formatting, e.g. 'Asia/Shanghai' or 'America/Los_Angeles' (default: UTC)."),
+        scope: z
+          .enum(["global", "project"])
+          .default("global")
+          .describe("Local session/countdown scope: 'global' across all workspaces or 'project' filtered to workspace_dir (default: 'global')."),
+        workspace_dir: z
+          .string()
+          .optional()
+          .describe(
+            "Workspace directory for project-scoped countdown filtering (defaults to process.cwd() when scope='project'; hashed locally and never returned).",
+          ),
+        auth_mode: z
+          .string()
+          .default("all")
+          .describe("Optional auth channel filter for local session/countdown calculation ('all', 'google_oauth', 'gcp_vertex_adc', 'gcp_adc', 'gemini_api_key', 'vertex_express_key', 'unknown', or any registered channel_id; default: 'all')."),
+        lang: z
+          .enum(["en", "zh", "auto"])
+          .default("auto")
+          .describe("Output language ('en', 'zh', or 'auto' from AGYCRAFT_LANG / system locale; default: 'auto')."),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
     },
     async ({ plan, product, timezone, scope, workspace_dir, auth_mode, lang }) => {
+      try {
       const effectiveLocale =
         lang === "auto" && deps.defaultLang
           ? resolveLocale(deps.defaultLang, process.env)
@@ -1121,6 +1204,9 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
           },
         ],
       };
+      } catch (error) {
+        return toToolErrorResult("get_ecosystem_status", error);
+      }
     },
   );
 
@@ -1148,8 +1234,15 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
             "When true, include `global_servers`, `project_servers`, and `stale_caches` arrays plus all passing `doctor_issues`. Defaults to false for a compact summary.",
           ),
       },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
     async ({ cwd, lang, include_details = false }) => {
+      try {
       const effectiveLocale = resolveLocale(lang);
       const targetCwd = cwd ?? process.cwd();
       const [doctorReport, mcpReport] = await Promise.all([
@@ -1218,6 +1311,9 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
           },
         ],
       };
+      } catch (error) {
+        return toToolErrorResult("audit_environment", error);
+      }
     },
   );
 
