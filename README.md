@@ -4,7 +4,7 @@
 [![Agycraft MCP on mcprush](https://mcprush.com/badge/agycraft-mcp/score.svg)](https://mcprush.com/to/agycraft-mcp?ref=badge) [![LobeHub MCP](https://lobehub.com/badge/mcp/yuchengwang-agycraft-mcp)](https://lobehub.com/mcp/yuchengwang-agycraft-mcp) [![M8ven Score](https://m8ven.ai/badge/mcp/yuchengwang/agycraft-mcp)](https://m8ven.ai/mcp/yuchengwang/agycraft-mcp?s=readme) [![FreeMCP Score](https://freemcp.net/badge/yuchengwang-agycraft.svg)](https://freemcp.net/mcp-servers/yuchengwang-agycraft/)<br>
 [![Official MCP Registry](https://img.shields.io/badge/MCP_Registry-Official-0f172a)](https://registry.modelcontextprotocol.io/?q=agycraft-mcp) [![Glama](https://img.shields.io/badge/Glama-MCP_Directory-6366f1)](https://glama.ai/mcp/servers/YuchengWang/agycraft-mcp) [![io.github.YuchengWang/agycraft-mcp sur L’Agora](https://lagora.dev/badge/io.github.yuchengwang/agycraft-mcp.svg)](https://lagora.dev/fiche/io.github.yuchengwang/agycraft-mcp) [![Agensi](https://img.shields.io/badge/Agensi-Skill_Marketplace-0ea5e9)](https://www.agensi.io/skills/antigravity-gemini-cli-doctor-token-auditor) [![FindMCP](https://img.shields.io/badge/FindMCP-Listed-10b981)](https://findmcp.dev/servers/io-github-yuchengwang-agycraft-mcp) [![AI-Powered](https://img.shields.io/badge/AI--Powered-MCP_Directory-8b5cf6)](https://ai-powered.com/mcp/agycraft-mcp)
 
-Privacy-first local MCP server, runtime circuit breaker & offline CLI doctor for AI coding agents — Layer 2 of the [ModelCraft 4-Layer MCP Suite](https://modelcraft.dev/mcp/#agycraft-mcp). Available on [npm](https://www.npmjs.com/package/agycraft-mcp), [GitHub](https://github.com/YuchengWang/agycraft-mcp), [Official MCP Registry](https://registry.modelcontextprotocol.io/?q=agycraft-mcp) (`io.github.YuchengWang/agycraft-mcp`), [Glama](https://glama.ai/mcp/servers/YuchengWang/agycraft-mcp), [LobeHub](https://lobehub.com/mcp/yuchengwang-agycraft-mcp), [MCPRush](https://mcprush.com/yuchengwang/agycraft-mcp), [M8ven](https://m8ven.ai/mcp/yuchengwang/agycraft-mcp), [L'Agora](https://lagora.dev/fiche/io.github.yuchengwang/agycraft-mcp), and [Agensi](https://www.agensi.io/skills/antigravity-gemini-cli-doctor-token-auditor).
+Privacy-first local MCP server, runtime circuit breaker & offline CLI doctor for AI coding agents — Layer 2 of the [ModelCraft 4-Layer MCP Suite](https://modelcraft.dev/mcp/#agycraft-mcp). Available on [npm](https://www.npmjs.com/package/agycraft-mcp), [GitHub](https://github.com/YuchengWang/agycraft-mcp), and [Official MCP Registry](https://registry.modelcontextprotocol.io/?q=agycraft-mcp) (`io.github.YuchengWang/agycraft-mcp`).
 
 > **Independent community project. Not affiliated with or endorsed by Google.**
 
@@ -168,14 +168,6 @@ Special thanks to **Dr. Jessica Rudd** — Google Developer Expert (GDE) in GenA
 | **Layer 2** | **`agycraft-mcp`** | **MIT Open Source** | Local token/KV cache audit, `PreToolUse` circuit breaker & offline CLI doctor |
 | **Layer 3** | `modelcraft-chrome-devtools` | [Custom Collab](https://modelcraft.dev/mcp/#modelcraft-chrome-devtools) | Production-hardened Chrome DevTools fork with `--cuaProxy` & low-token DOM/network inspection |
 | **Layer 4** | `modelcraft-cua` | [Custom Collab](https://modelcraft.dev/mcp/#modelcraft-cua) | Isolated Xvfb virtual-screen Computer-Use driver & zero-plaintext 2FA/TOTP orchestration |
-
-## Directories & Ecosystem Listings
-
-| Category | Platforms |
-| :--- | :--- |
-| **Trust & Security Indexes** | [M8ven Trust Index](https://m8ven.ai/mcp/yuchengwang/agycraft-mcp) · [mcprush (Grade A)](https://mcprush.com/yuchengwang/agycraft-mcp) |
-| **MCP Directories** | [Official MCP Registry](https://registry.modelcontextprotocol.io/?q=agycraft-mcp) · [Glama](https://glama.ai/mcp/servers/YuchengWang/agycraft-mcp) · [LobeHub](https://lobehub.com/mcp/yuchengwang-agycraft-mcp) · [L'Agora](https://lagora.dev/fiche/io.github.yuchengwang/agycraft-mcp) · [FindMCP](https://findmcp.dev/servers/io-github-yuchengwang-agycraft-mcp) · [AI-Powered](https://ai-powered.com/mcp/agycraft-mcp) · [FreeMCP](https://freemcp.net/mcp-servers/yuchengwang-agycraft/) |
-| **Agent Skill Marketplaces** | [Agensi](https://www.agensi.io/skills/antigravity-gemini-cli-doctor-token-auditor) |
 
 ## Changelog
 
