@@ -734,46 +734,178 @@ describe("MCP Server (5 tools end-to-end)", () => {
   });
 
   it("excludes deprecated gemini-3.8-flash from lookup_model_guide task recommendations while keeping explicit lookup", async () => {
-    const taskRes = await client.callTool({
-      name: "lookup_model_guide",
-      arguments: { task: "fast batch", provider: "all" },
-    });
-    const taskJson = JSON.parse((taskRes.content as Array<{ text: string }>)[0]!.text);
-    const recommended = taskJson.models as Array<{ id: string; lifecycle: string }>;
-    expect(recommended.length).toBeGreaterThan(0);
-    expect(recommended.every((m) => m.lifecycle !== "deprecated" && m.lifecycle !== "removed")).toBe(true);
-    expect(recommended.some((m) => m.id === "gemini-3.8-flash")).toBe(false);
+    const fixtureSnapshotsDir = join(tempDir, "fixture-snapshots");
+    await mkdir(fixtureSnapshotsDir, { recursive: true });
 
-    const explicitRes = await client.callTool({
-      name: "lookup_model_guide",
-      arguments: { model_id: "gemini-3.8-flash", include_history: true },
-    });
-    const explicitJson = JSON.parse((explicitRes.content as Array<{ text: string }>)[0]!.text);
-    expect((explicitJson.models as Array<{ id: string }>).some((m) => m.id === "gemini-3.8-flash")).toBe(true);
-    expect(explicitJson.deprecation_warnings).toHaveLength(1);
-    expect(explicitJson.deprecation_warnings[0]).toMatchObject({
-      model: "gemini-3.8-flash",
-      lifecycle: "deprecated",
-      replacement_model_id: "gemini-4-hydrogen",
+    const makeFixtureModel = (overrides: {
+      id: string;
+      provider: string;
+      lifecycle?: string;
+      codename?: string | null;
+      aliases?: string[];
+      replacement_model_id?: string | null;
+      best_for?: string[];
+      summary?: string;
+      cost_tier?: string;
+    }) => ({
+      id: overrides.id,
+      provider: overrides.provider,
+      api_model_id: overrides.id,
+      aliases: overrides.aliases ?? [],
+      display_name: overrides.id,
+      family: overrides.provider === "anthropic" ? "Claude" : "Gemini",
+      codename: overrides.codename ?? null,
+      lifecycle: overrides.lifecycle ?? "active",
+      deprecated_date: overrides.lifecycle === "deprecated" ? "2026-10-01" : null,
+      replacement_model_id: overrides.replacement_model_id ?? null,
+      summary: overrides.summary ?? `${overrides.id} summary`,
+      specs: {
+        context_window_tokens: 200_000,
+        max_output_tokens: 16_384,
+        supports_thinking: false,
+        thinking_levels: ["off"],
+        implicit_cache_min_tokens: 4096,
+        speed_tier: "fast",
+        reasoning_tier: "standard",
+        modalities_in: ["text"],
+        modalities_out: ["text"],
+      },
+      pricing: {
+        input_per_1m_usd: 1.5,
+        output_per_1m_usd: 7.5,
+        cached_input_per_1m_usd: 0.15,
+        thinking_billed_as_output: true,
+      },
+      quota_profile: {
+        shared_bucket_cost_tier: overrides.cost_tier ?? "low",
+      },
+      best_for: overrides.best_for ?? ["fast batch"],
+      not_recommended_for: [],
+      official_source_urls: ["https://ai.google.dev/gemini-api/docs/models"],
     });
 
-    // Supports provider='anthropic' and alias lookup
-    const anthropicRes = await client.callTool({
-      name: "lookup_model_guide",
-      arguments: { provider: "anthropic" },
-    });
-    const anthropicJson = JSON.parse((anthropicRes.content as Array<{ text: string }>)[0]!.text);
-    const anthropicModels = anthropicJson.models as Array<{ id: string; provider: string }>;
-    expect(anthropicModels.length).toBeGreaterThanOrEqual(4);
-    expect(anthropicModels.every((m) => m.provider === "anthropic")).toBe(true);
-    expect(anthropicModels.some((m) => m.id === "claude-sonnet-4-5")).toBe(true);
+    await writeFile(
+      join(fixtureSnapshotsDir, "models.json"),
+      JSON.stringify({
+        schema_version: "1.0.0",
+        generated_at: "2026-12-01T00:00:00.000Z",
+        source: "test-fixture",
+        models: [
+          makeFixtureModel({
+            id: "gemini-3.8-flash",
+            provider: "google",
+            lifecycle: "deprecated",
+            codename: "Flash",
+            aliases: ["gemini-3-8-flash", "MODEL_TIER_FLASH"],
+            replacement_model_id: "gemini-4-hydrogen",
+            best_for: ["fast batch"],
+          }),
+          makeFixtureModel({
+            id: "gemini-4-hydrogen",
+            provider: "google",
+            codename: "Hydrogen",
+            aliases: ["agy-hydrogen"],
+            best_for: ["fast batch", "quick qa"],
+          }),
+          makeFixtureModel({
+            id: "gemini-3.5-flash-lite",
+            provider: "google",
+            codename: "Flash-Lite",
+            aliases: ["MODEL_TIER_FLASH_LITE"],
+            best_for: ["fast batch"],
+          }),
+          makeFixtureModel({ id: "claude-sonnet-4-5", provider: "anthropic" }),
+          makeFixtureModel({ id: "claude-sonnet-5-5", provider: "anthropic" }),
+          makeFixtureModel({ id: "claude-opus-4-6", provider: "anthropic" }),
+          makeFixtureModel({ id: "claude-haiku-4-5", provider: "anthropic" }),
+          makeFixtureModel({
+            id: "claude-legacy-removed",
+            provider: "anthropic",
+            lifecycle: "removed",
+          }),
+        ],
+      }),
+      "utf8",
+    );
 
-    const aliasRes = await client.callTool({
-      name: "lookup_model_guide",
-      arguments: { model_id: "MODEL_TIER_FLASH_LITE" },
+    await writeFile(
+      join(fixtureSnapshotsDir, "chronicle.json"),
+      JSON.stringify({
+        schema_version: "1.0.0",
+        generated_at: "2026-12-01T00:00:00.000Z",
+        source: "test-fixture",
+        entries: [
+          {
+            id: "chr-38-flash",
+            date: "2026-10-01",
+            title: "Deprecated gemini-3.8-flash",
+            summary: "Replaced by gemini-4-hydrogen",
+            entity_ids: ["gemini-3.8-flash"],
+            impact: "medium",
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const fixtureServer = createAgycraftServer({
+      snapshotClient: new SnapshotClient({
+        cacheDir: join(tempDir, "fixture-cache"),
+        snapshotsDir: fixtureSnapshotsDir,
+        offlineOnly: true,
+      }),
+      usageLogPath: join(tempDir, "usage.jsonl"),
+      geminiOtelPath: join(tempDir, "nonexistent-otel.jsonl"),
     });
-    const aliasJson = JSON.parse((aliasRes.content as Array<{ text: string }>)[0]!.text);
-    expect((aliasJson.models as Array<{ id: string }>).some((m) => m.id === "gemini-3.5-flash-lite")).toBe(true);
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    const fixtureClient = new Client({ name: "fixture-client", version: "0.1.0" });
+    await Promise.all([fixtureServer.connect(st), fixtureClient.connect(ct)]);
+
+    try {
+      const taskRes = await fixtureClient.callTool({
+        name: "lookup_model_guide",
+        arguments: { task: "fast batch", provider: "all" },
+      });
+      const taskJson = JSON.parse((taskRes.content as Array<{ text: string }>)[0]!.text);
+      const recommended = taskJson.models as Array<{ id: string; lifecycle: string }>;
+      expect(recommended.length).toBeGreaterThan(0);
+      expect(recommended.every((m) => m.lifecycle !== "deprecated" && m.lifecycle !== "removed")).toBe(true);
+      expect(recommended.some((m) => m.id === "gemini-3.8-flash")).toBe(false);
+
+      const explicitRes = await fixtureClient.callTool({
+        name: "lookup_model_guide",
+        arguments: { model_id: "gemini-3.8-flash", include_history: true },
+      });
+      const explicitJson = JSON.parse((explicitRes.content as Array<{ text: string }>)[0]!.text);
+      expect((explicitJson.models as Array<{ id: string }>).some((m) => m.id === "gemini-3.8-flash")).toBe(true);
+      expect(explicitJson.deprecation_warnings).toHaveLength(1);
+      expect(explicitJson.deprecation_warnings[0]).toMatchObject({
+        model: "gemini-3.8-flash",
+        lifecycle: "deprecated",
+        replacement_model_id: "gemini-4-hydrogen",
+      });
+
+      // Supports provider='anthropic' and alias lookup while excluding removed models
+      const anthropicRes = await fixtureClient.callTool({
+        name: "lookup_model_guide",
+        arguments: { provider: "anthropic" },
+      });
+      const anthropicJson = JSON.parse((anthropicRes.content as Array<{ text: string }>)[0]!.text);
+      const anthropicModels = anthropicJson.models as Array<{ id: string; provider: string }>;
+      expect(anthropicModels.length).toBeGreaterThanOrEqual(4);
+      expect(anthropicModels.every((m) => m.provider === "anthropic")).toBe(true);
+      expect(anthropicModels.some((m) => m.id === "claude-sonnet-4-5")).toBe(true);
+      expect(anthropicModels.some((m) => m.id === "claude-legacy-removed")).toBe(false);
+
+      const aliasRes = await fixtureClient.callTool({
+        name: "lookup_model_guide",
+        arguments: { model_id: "MODEL_TIER_FLASH_LITE" },
+      });
+      const aliasJson = JSON.parse((aliasRes.content as Array<{ text: string }>)[0]!.text);
+      expect((aliasJson.models as Array<{ id: string }>).some((m) => m.id === "gemini-3.5-flash-lite")).toBe(true);
+    } finally {
+      await fixtureClient.close();
+    }
   });
 
   it("auto-detects latest transcript.jsonl in get_saving_recommendations and exposes polling_waste_summary in analyze_token_usage", async () => {
