@@ -1,0 +1,24 @@
+# Smithery configuration file: https://smithery.ai/docs/build/project-config/smithery-yaml
+
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      lang:
+        type: string
+        title: Response Language
+        description: Optional output language ('auto', 'en', or 'zh').
+        enum:
+          - auto
+          - en
+          - zh
+        default: auto
+  commandFunction: |-
+    (config) => ({
+      command: 'npx',
+      args: ['-y', 'agycraft-mcp'],
+      env: config?.lang ? { AGYCRAFT_LANG: config.lang } : {}
+    })
+  exampleConfig:
+    lang: auto

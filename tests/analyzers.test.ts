@@ -789,27 +789,118 @@ describe("Analyzers", () => {
   });
 
   it("prevents generic Flash codename from intercepting historical gemini-2.0/3.5/3.7-flash models", () => {
-    const modelsSnap = JSON.parse(
-      readFileSync(join(process.cwd(), "snapshots", "models.json"), "utf8"),
-    ) as ModelsSnapshot;
+    const makeFixtureModel = (
+      overrides: Partial<ModelsSnapshot["models"][number]> &
+        Pick<ModelsSnapshot["models"][number], "id" | "provider">,
+    ): ModelsSnapshot["models"][number] => ({
+      api_model_id: overrides.id,
+      display_name: overrides.id,
+      family: "Gemini",
+      lifecycle: "active",
+      summary: `${overrides.id} fixture`,
+      specs: {
+        context_window_tokens: 1_000_000,
+        max_output_tokens: 65_536,
+        supports_thinking: false,
+        thinking_levels: ["off"],
+        implicit_cache_min_tokens: 4096,
+        speed_tier: "fast",
+        reasoning_tier: "standard",
+        modalities_in: ["text"],
+        modalities_out: ["text"],
+      },
+      pricing: {
+        input_per_1m_usd: 1.5,
+        output_per_1m_usd: 7.5,
+        cached_input_per_1m_usd: 0.15,
+        thinking_billed_as_output: true,
+      },
+      quota_profile: {
+        shared_bucket_cost_tier: "low",
+      },
+      best_for: [],
+      not_recommended_for: [],
+      official_source_urls: [],
+      ...overrides,
+    });
+
+    const fixtureModels: ModelsSnapshot["models"] = [
+      makeFixtureModel({
+        id: "gemini-3.8-flash",
+        provider: "google",
+        aliases: ["gemini-3-8-flash", "MODEL_TIER_FLASH"],
+        codename: "Flash",
+        lifecycle: "deprecated",
+        replacement_model_id: "gemini-4-hydrogen",
+      }),
+      makeFixtureModel({
+        id: "gemini-2.0-flash",
+        provider: "google",
+        aliases: ["gemini-2-0-flash"],
+        codename: "2.0 Flash",
+        lifecycle: "removed",
+        replacement_model_id: "gemini-3.5-flash-lite",
+        pricing: {
+          input_per_1m_usd: 0.1,
+          output_per_1m_usd: 0.4,
+          cached_input_per_1m_usd: 0.025,
+          thinking_billed_as_output: false,
+        },
+      }),
+      makeFixtureModel({
+        id: "gemini-2.0-flash-lite",
+        provider: "google",
+        aliases: ["gemini-2-0-flash-lite"],
+        lifecycle: "removed",
+        pricing: {
+          input_per_1m_usd: 0.075,
+          output_per_1m_usd: 0.3,
+          cached_input_per_1m_usd: 0.01875,
+          thinking_billed_as_output: false,
+        },
+      }),
+      makeFixtureModel({
+        id: "gemini-1.5-pro",
+        provider: "google",
+        aliases: ["gemini-1-5-pro"],
+        lifecycle: "removed",
+        pricing: {
+          input_per_1m_usd: 1.25,
+          output_per_1m_usd: 5.0,
+          cached_input_per_1m_usd: 0.3125,
+          thinking_billed_as_output: false,
+        },
+      }),
+      makeFixtureModel({
+        id: "gemini-4-neon",
+        provider: "google",
+        codename: "Neon",
+      }),
+      makeFixtureModel({
+        id: "gemini-4-hydrogen",
+        provider: "google",
+        aliases: ["agy-hydrogen"],
+        codename: "Hydrogen",
+      }),
+    ];
 
     for (const histModel of ["gemini-3.5-flash", "gemini-3.7-flash"]) {
-      expect(findModelEntry(histModel, modelsSnap.models)).toBeUndefined();
-      const pricing = findModelPricing(histModel, modelsSnap.models);
+      expect(findModelEntry(histModel, fixtureModels)).toBeUndefined();
+      const pricing = findModelPricing(histModel, fixtureModels);
       expect(pricing.input).toBe(0.3);
       expect(pricing.cachedInput).toBe(0.075);
       expect(pricing.output).toBe(2.5);
     }
 
-    expect(findModelEntry("gemini-2.0-flash", modelsSnap.models)?.id).toBe("gemini-2.0-flash");
-    expect(findModelEntry("gemini-4-neon-high", modelsSnap.models)?.id).toBe("gemini-4-neon");
-    expect(findModelEntry("agy-hydrogen-low", modelsSnap.models)?.id).toBe("gemini-4-hydrogen");
+    expect(findModelEntry("gemini-2.0-flash", fixtureModels)?.id).toBe("gemini-2.0-flash");
+    expect(findModelEntry("gemini-4-neon-high", fixtureModels)?.id).toBe("gemini-4-neon");
+    expect(findModelEntry("agy-hydrogen-low", fixtureModels)?.id).toBe("gemini-4-hydrogen");
 
-    const flashLitePricing = findModelPricing("gemini-2.0-flash-lite", modelsSnap.models);
+    const flashLitePricing = findModelPricing("gemini-2.0-flash-lite", fixtureModels);
     expect(flashLitePricing.input).toBe(0.075);
     expect(flashLitePricing.output).toBe(0.3);
 
-    const legacyProPricing = findModelPricing("gemini-1.5-pro", modelsSnap.models);
+    const legacyProPricing = findModelPricing("gemini-1.5-pro", fixtureModels);
     expect(legacyProPricing.input).toBe(1.25);
     expect(legacyProPricing.output).toBe(5.0);
   });

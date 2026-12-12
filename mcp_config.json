@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "agycraft": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "agycraft-mcp"
+      ]
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "name": "agycraft-mcp",
+  "version": "0.4.5",
+  "description": "Privacy-first local MCP server, runtime circuit breaker & CLI doctor for Antigravity, Claude Code, Codex & Gemini CLI — audit tokens, KV cache, and quota burn.",
+  "author": {
+    "name": "YuchengWang",
+    "url": "https://github.com/YuchengWang"
+  },
+  "homepage": "https://github.com/YuchengWang/agycraft-mcp",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/YuchengWang/agycraft-mcp.git"
+  },
+  "license": "MIT",
+  "logo": "assets/logo.svg"
+}
