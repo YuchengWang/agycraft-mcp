@@ -77,6 +77,7 @@ describe("CLI commands (doctor, setup, clear-local-data)", () => {
     const output = formatDoctorReport(report);
     expect(output).toContain("Git Safety Guardrail");
     expect(output).toContain(".geminiignore");
+    expect(output).toContain("https://github.com/YuchengWang/agycraft-mcp");
   });
 
   it("setup returns non-destructive opt-in instructions with logPrompts: false", () => {
@@ -422,6 +423,7 @@ describe("CLI commands (doctor, setup, clear-local-data)", () => {
     expect(formatted).toContain("Estimated GCP / API Spend");
     expect(formatted).toContain("agycraft-mcp Snapshot (5h, 100% local)");
     expect(formatted).toContain("npx -y agycraft-mcp@latest doctor --cost --window 24h");
+    expect(formatted).toContain("https://github.com/YuchengWang/agycraft-mcp");
 
     const serialized = JSON.stringify(costReport) + formatted;
     expect(serialized).not.toContain("session_hash");

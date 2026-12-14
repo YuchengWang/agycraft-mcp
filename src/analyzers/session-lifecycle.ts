@@ -75,6 +75,15 @@ function formatTokensK(tokens: number): string {
   return `${tokens}`;
 }
 
+export function formatLifecycleTelemetryTag(m: SessionLifecycleMetrics): string {
+  const ctx = formatTokensK(Math.max(0, m.current_input_tokens));
+  const hit = Math.round(Math.max(0, Math.min(100, m.recent_cache_hit_pct)) * 10) / 10;
+  const idleSec = Math.round(Math.max(0, m.idle_gap_sec));
+  const warmth =
+    idleSec >= 300 || hit < 50 ? "COLD" : hit >= 85 ? "WARM" : "COOLING";
+  return `[ctx: ${ctx} | cache: ${hit}% ${warmth} | idle: ${idleSec}s | turns: ${m.planner_turns_since_compact}]`;
+}
+
 export function formatLifecycleAdvice(
   action: LifecycleAction,
   reason: LifecycleReasonCode,

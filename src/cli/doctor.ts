@@ -932,6 +932,9 @@ export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> 
   };
 }
 
+const GITHUB_STAR_HINT =
+  "Helpful? Star us on GitHub: https://github.com/YuchengWang/agycraft-mcp";
+
 export function formatDoctorReport(report: DoctorReport): string {
   const icon: Record<CheckSeverity, string> = {
     ok: "[OK]",
@@ -989,6 +992,7 @@ export function formatDoctorReport(report: DoctorReport): string {
     }
   }
 
+  lines.push("", GITHUB_STAR_HINT);
   return lines.join("\n");
 }
 
@@ -1144,5 +1148,6 @@ export function formatDoctorCostReport(report: DoctorCostReport): string {
     lines.push("╰───────────────────────────────────────────────────────────────");
   }
 
+  lines.push("", GITHUB_STAR_HINT);
   return lines.join("\n");
 }

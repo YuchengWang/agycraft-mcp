@@ -537,4 +537,53 @@ describe("mcp-audit analyzer & CLI", () => {
       await rm(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it("flags idle/zombie MCP servers with 0 calls in observed 7d usage", async () => {
+    const tmpRoot = await mkdtemp(join(tmpdir(), "agycraft-mcp-zombie-"));
+    try {
+      const homeDir = join(tmpRoot, "home");
+      const geminiDir = join(homeDir, ".gemini");
+      const projectDir = join(tmpRoot, "project");
+      await mkdir(join(geminiDir, "antigravity", "mcp", "idle_heavy"), {
+        recursive: true,
+      });
+      await mkdir(projectDir, { recursive: true });
+      await writeFile(
+        join(geminiDir, "antigravity", "mcp_config.json"),
+        JSON.stringify({
+          mcpServers: {
+            idle_heavy: { command: "npx", args: ["-y", "idle-heavy-mcp"] },
+          },
+        }),
+        "utf8",
+      );
+      await writeFile(
+        join(geminiDir, "antigravity", "mcp", "idle_heavy", "big_tool.json"),
+        JSON.stringify({
+          name: "big_tool",
+          description: "x".repeat(16_000),
+        }),
+        "utf8",
+      );
+
+      const report = await runMcpAudit({
+        cwd: projectDir,
+        homeDir,
+        geminiDir,
+        claudeJsonPath: join(homeDir, ".claude.json"),
+        codexConfigPath: join(homeDir, ".codex", "config.toml"),
+        cursorMcpPath: join(homeDir, ".cursor", "mcp.json"),
+        observedToolUsage: { read_file: 12 },
+        lang: "en",
+      });
+
+      const srv = report.global.servers.find((s) => s.name === "idle_heavy")!;
+      expect(srv.observed_calls_7d).toBe(0);
+      expect(srv.zombie_candidate).toBe(true);
+      expect(report.checks.some((c) => c.id === "mcp_zombie_server")).toBe(true);
+      expect(formatMcpAuditReport(report, "en")).toContain("[0 calls/7d]");
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

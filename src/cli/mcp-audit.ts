@@ -1,9 +1,12 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import {
   analyzeMcpAudit,
   type AuditedMcpServer,
   type McpAuditReport,
 } from "../analyzers/mcp-audit.js";
 import { resolveLocale, type SupportedLocale } from "../i18n.js";
+import { formatShanghaiDate, getTraceDir } from "../utils/trace-logger.js";
 
 export interface RunMcpAuditOptions {
   cwd?: string;
@@ -14,12 +17,45 @@ export interface RunMcpAuditOptions {
   cursorMcpPath?: string;
   lang?: string;
   topN?: number;
+  traceDir?: string;
+  observedToolUsage?: Record<string, number>;
+}
+
+async function loadRecentObservedToolUsage(
+  traceDir: string,
+  days = 7,
+): Promise<Record<string, number>> {
+  const counts: Record<string, number> = {};
+  const nowMs = Date.now();
+  for (let i = 0; i < days; i++) {
+    const date = formatShanghaiDate(nowMs - i * 86_400_000);
+    try {
+      const content = await readFile(join(traceDir, `${date}.jsonl`), "utf8");
+      for (const line of content.split("\n")) {
+        if (!line.trim()) continue;
+        try {
+          const row = JSON.parse(line) as Record<string, unknown>;
+          if (row.stage === "hook_guard" && typeof row.tool === "string" && row.tool) {
+            counts[row.tool] = (counts[row.tool] ?? 0) + 1;
+          }
+        } catch {
+          // ignore malformed trace line
+        }
+      }
+    } catch {
+      // ignore missing day file
+    }
+  }
+  return counts;
 }
 
 export async function runMcpAudit(
   options?: RunMcpAuditOptions,
 ): Promise<McpAuditReport> {
   const locale = resolveLocale(options?.lang);
+  const observedToolUsage =
+    options?.observedToolUsage ??
+    (await loadRecentObservedToolUsage(options?.traceDir ?? getTraceDir()));
   return analyzeMcpAudit({
     ...(options?.cwd ? { cwd: options.cwd } : {}),
     ...(options?.homeDir ? { homeDir: options.homeDir } : {}),
@@ -28,6 +64,7 @@ export async function runMcpAudit(
     ...(options?.codexConfigPath ? { codexConfigPath: options.codexConfigPath } : {}),
     ...(options?.cursorMcpPath ? { cursorMcpPath: options.cursorMcpPath } : {}),
     ...(options?.topN !== undefined ? { topN: options.topN } : {}),
+    ...(Object.keys(observedToolUsage).length > 0 ? { observedToolUsage } : {}),
     locale,
   });
 }
@@ -45,8 +82,13 @@ function formatServerLines(srv: AuditedMcpServer, locale: SupportedLocale): stri
       ? " [入口失效]"
       : " [DEAD ENTRYPOINT]"
     : "";
+  const zombieTag = srv.zombie_candidate
+    ? locale === "zh"
+      ? " [近7天0调用]"
+      : " [0 calls/7d]"
+    : "";
   const lines = [
-    `  - ${srv.name} [${srv.platform} | ${scopeTag} | ${statusTag}]${cacheTag}${deadTag} (${srv.source_label}): ${srv.tool_count} tools | per-turn ~${srv.effective_per_turn_tokens.toLocaleString()} tok | full-schema ~${srv.full_schema_tokens.toLocaleString()} tok | instructions ~${srv.instructions_tokens.toLocaleString()} tok`,
+    `  - ${srv.name} [${srv.platform} | ${scopeTag} | ${statusTag}]${cacheTag}${deadTag}${zombieTag} (${srv.source_label}): ${srv.tool_count} tools | per-turn ~${srv.effective_per_turn_tokens.toLocaleString()} tok | full-schema ~${srv.full_schema_tokens.toLocaleString()} tok | instructions ~${srv.instructions_tokens.toLocaleString()} tok`,
   ];
   if (srv.dead_entrypoint && srv.dead_entrypoint_target) {
     lines.push(
