@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import {
   evaluateSessionLifecycle,
   formatCompactAdoptedCelebration,
+  formatLifecycleTelemetryTag,
   type AlertCooldownState,
   type LifecycleAction,
   type SessionLifecycleDecision,
@@ -24,6 +25,8 @@ export interface HookCheckOptions {
   brainDir?: string | null;
   stateFilePath?: string;
   traceDir?: string;
+  handoffDir?: string;
+  cwd?: string;
   tailBytes?: number;
   nowMs?: number;
   lang?: string;
@@ -35,6 +38,8 @@ export interface HookCheckResult {
   metrics?: SessionLifecycleMetrics;
   state_file: string;
   celebration_message?: string;
+  telemetry_tag?: string;
+  handoff_found?: boolean;
 }
 
 export interface PendingAdvice {
@@ -445,6 +450,30 @@ async function saveAdviceState(
   }
 }
 
+async function hasRecentHandoffFile(
+  handoffDir: string,
+  nowMs: number,
+  maxAgeMs = 10 * 60 * 1000,
+): Promise<boolean> {
+  try {
+    const entries = await readdir(handoffDir);
+    const candidates = entries.filter((name) => /^handoff.*\.md$/i.test(name));
+    for (const name of candidates) {
+      try {
+        const s = await stat(join(handoffDir, name));
+        if (s.isFile() && nowMs - s.mtimeMs <= maxAgeMs) {
+          return true;
+        }
+      } catch {
+        // ignore unreadable candidate
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export async function runHookCheck(
   options?: HookCheckOptions,
 ): Promise<HookCheckResult> {
@@ -568,11 +597,31 @@ export async function runHookCheck(
     { traceDir: options?.traceDir, nowMs },
   );
 
+  const telemetryTag = formatLifecycleTelemetryTag(metrics);
+  let handoffFound: boolean | undefined;
+  if (
+    decision.should_notify &&
+    decision.message &&
+    (decision.action === "SUGGEST_NEW_SESSION" || decision.action === "URGENT_ROTATE")
+  ) {
+    const handoffDir =
+      options?.handoffDir ?? join(options?.cwd ?? process.cwd(), "tmp");
+    handoffFound = await hasRecentHandoffFile(handoffDir, nowMs);
+    if (!handoffFound) {
+      decision.message +=
+        locale === "zh"
+          ? "（未检测到近期 tmp/handoff*.md，建议先将当前状态落盘再切换会话）"
+          : " (No recent tmp/handoff*.md found; write a handoff file before rotating.)";
+    }
+  }
+
   return {
     transcript_found: true,
     decision,
     metrics,
     state_file: stateFile,
+    telemetry_tag: telemetryTag,
+    ...(handoffFound !== undefined ? { handoff_found: handoffFound } : {}),
     ...(celebrationMessage ? { celebration_message: celebrationMessage } : {}),
   };
 }
@@ -654,7 +703,8 @@ export function formatHookCheckOutput(
     return {};
   }
   if (result.decision.should_notify && result.decision.message) {
-    const localizedMsg = `${result.decision.message}${LOCALE_FOLLOW_DIRECTIVE}`;
+    const tagPrefix = result.telemetry_tag ? `${result.telemetry_tag} ` : "";
+    const localizedMsg = `${tagPrefix}${result.decision.message}${LOCALE_FOLLOW_DIRECTIVE}`;
     if (format === "claude-code") {
       return {
         decision: "block",

@@ -42,6 +42,8 @@ export interface AuditedMcpServer {
   top_heavy_tools: McpHeavyTool[];
   dead_entrypoint?: boolean;
   dead_entrypoint_target?: string;
+  observed_calls_7d?: number;
+  zombie_candidate?: boolean;
 }
 
 export interface McpDimensionSummary {
@@ -67,7 +69,8 @@ export interface McpAuditCheck {
     | "mcp_shadow_duplicate"
     | "mcp_functional_overlap"
     | "mcp_stale_cache"
-    | "mcp_dead_entrypoint";
+    | "mcp_dead_entrypoint"
+    | "mcp_zombie_server";
   severity: McpAuditSeverity;
   title: string;
   detail: string;
@@ -108,6 +111,7 @@ export interface McpAuditOptions {
   cursorMcpPath?: string;
   locale?: SupportedLocale;
   topN?: number;
+  observedToolUsage?: Record<string, number>;
 }
 
 interface DiscoveredMcpServer {
@@ -642,10 +646,44 @@ function dedupeActiveServersAcrossPlatforms(servers: AuditedMcpServer[]): Audite
   return Array.from(byKey.values());
 }
 
+function countObservedCallsForServer(
+  serverName: string,
+  cache: CachedMcpSchema | undefined,
+  observedToolUsage?: Record<string, number>,
+): number | undefined {
+  if (!observedToolUsage || Object.keys(observedToolUsage).length === 0) {
+    return undefined;
+  }
+  const normalizedServer = serverName.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const exactToolSet = new Set(
+    (cache?.toolNames ?? []).map((t) => t.toLowerCase()),
+  );
+  let total = 0;
+  for (const [rawTool, count] of Object.entries(observedToolUsage)) {
+    if (!Number.isFinite(count) || count <= 0) {
+      continue;
+    }
+    const lowerTool = rawTool.toLowerCase();
+    if (exactToolSet.has(lowerTool)) {
+      total += count;
+      continue;
+    }
+    if (lowerTool.startsWith("mcp_")) {
+      const rest = lowerTool.slice(4);
+      const normRest = rest.replace(/[^a-z0-9]/g, "");
+      if (normalizedServer.length > 0 && normRest.startsWith(normalizedServer)) {
+        total += count;
+      }
+    }
+  }
+  return total;
+}
+
 function buildAuditedServer(
   server: DiscoveredMcpServer,
   cache: CachedMcpSchema | undefined,
   entrypointCheck?: { dead: boolean; target?: string },
+  observedToolUsage?: Record<string, number>,
 ): AuditedMcpServer {
   const hasCache = cache !== undefined;
   const toolCount = cache?.toolCount ?? 0;
@@ -687,6 +725,16 @@ function buildAuditedServer(
       server.platform === "agy" ? "no_local_cache" : "remote_or_unprobed_schema";
   }
 
+  const observedCalls = countObservedCallsForServer(
+    server.name,
+    cache,
+    observedToolUsage,
+  );
+  const zombieCandidate =
+    observedCalls === 0 &&
+    server.enabled &&
+    (fullSchemaTokens >= 3_000 || effectivePerTurnTokens >= 500);
+
   return {
     name: server.name,
     scope: server.scope,
@@ -708,6 +756,8 @@ function buildAuditedServer(
     on_demand_load_tokens: onDemandLoadTokens,
     effective_per_turn_tokens: effectivePerTurnTokens,
     top_heavy_tools: cache?.topHeavyTools ?? [],
+    ...(observedCalls !== undefined ? { observed_calls_7d: observedCalls } : {}),
+    ...(zombieCandidate ? { zombie_candidate: true } : {}),
     ...(entrypointCheck?.dead
       ? {
           dead_entrypoint: true,
@@ -893,7 +943,12 @@ export async function analyzeMcpAudit(
       matchedCacheDirs.add(cache.dirName);
     }
     const entrypointCheck = await checkDeadEntrypoint(srv, cwd, homeDir);
-    const audited = buildAuditedServer(srv, cache, entrypointCheck);
+    const audited = buildAuditedServer(
+      srv,
+      cache,
+      entrypointCheck,
+      options?.observedToolUsage,
+    );
     if (srv.dimension === "global") {
       globalServers.push(audited);
     } else {
@@ -951,6 +1006,7 @@ export async function analyzeMcpAudit(
     (s) => s.tool_count >= MCP_MANY_TOOLS_WARN_COUNT,
   );
   const deadEntrypointServers = allActive.filter((s) => s.dead_entrypoint);
+  const zombieServers = dedupedActive.filter((s) => s.zombie_candidate);
 
   const checks: McpAuditCheck[] = [];
   const recommendations: string[] = [];
@@ -1057,6 +1113,33 @@ export async function analyzeMcpAudit(
       locale === "zh"
         ? `功能重叠提示 (${overlapText}): 按当前任务保留主力工具即可，减少每轮清单体积。`
         : `Functional overlap (${overlapText}): disable unused overlapping servers to keep context lean.`,
+    );
+  }
+
+  if (zombieServers.length > 0) {
+    const zombieText = zombieServers
+      .map((s) => `${s.name} (~${s.full_schema_tokens.toLocaleString()} tok, 0 calls)`)
+      .join(", ");
+    checks.push({
+      id: "mcp_zombie_server",
+      severity: "info",
+      title:
+        locale === "zh"
+          ? `检测到近 7 天零调用的僵尸 MCP (${zombieServers.length} 个)`
+          : `Idle/zombie MCP servers with 0 calls in 7d (${zombieServers.length})`,
+      detail:
+        locale === "zh"
+          ? `以下已启用的 MCP 在近 7 天 trace 中 0 次调用，但仍持续占用 Schema/清单空间: ${zombieText}。`
+          : `Enabled MCP servers with 0 observed calls in the last 7d trace window: ${zombieText}.`,
+      fix_hint:
+        locale === "zh"
+          ? "建议在 ~/.gemini/mcp-server-enablement.json 中按需禁用，或迁移为项目级按需配置。"
+          : "Consider disabling unused servers in ~/.gemini/mcp-server-enablement.json or scoping them per project.",
+    });
+    recommendations.push(
+      locale === "zh"
+        ? `清理僵尸 MCP (${zombieServers.map((s) => s.name).join(", ")}): 近 7 天零调用但持续占用上下文，建议禁用。`
+        : `Trim idle MCPs (${zombieServers.map((s) => s.name).join(", ")}): 0 calls in 7d while adding context overhead.`,
     );
   }
 

@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -7,6 +7,7 @@ import { buildSetupInstructions } from "../src/cli/setup.js";
 import {
   formatTraceSummaryReport,
   runTraceSummary,
+  summarizeDay,
 } from "../src/cli/trace-summary.js";
 import { parseTranscriptLines } from "../src/collectors/transcript-meta.js";
 import { main as cliMain } from "../src/index.js";
@@ -283,5 +284,60 @@ describe("Trace Logger, Payload/Multimodal Bloat Antipatterns, and trace-summary
     expect(meta.latest_input_tokens).toBe(23_373);
     expect(meta.large_tool_payload_count).toBe(0);
     expect(meta.session_total_tokens).toBe(182_300 + 220_900 + 23_573);
+  });
+
+  it("computes /compact ROI metrics (saved tokens, drop %, post-cache hit, re-bloat) in summarizeDay", async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), "agycraft-roi-"));
+    try {
+      const agycraftTraceDir = join(tmpDir, "agycraft");
+      const agyFastTraceDir = join(tmpDir, "agy-fast");
+      await mkdir(agycraftTraceDir, { recursive: true });
+      await mkdir(agyFastTraceDir, { recursive: true });
+
+      const date = "2026-12-14";
+      const baseTs = Date.UTC(2026, 11, 14, 2, 0, 0);
+      await writeFile(
+        join(agycraftTraceDir, `${date}.jsonl`),
+        [
+          JSON.stringify({
+            ts: baseTs,
+            stage: "lifecycle_outcome",
+            session_hash: "s1",
+            outcome: "compact_adopted",
+            tokens_before: 200_000,
+            tokens_after: 80_000,
+            tokens_dropped: 120_000,
+            turns_to_adopt: 1,
+          }),
+          JSON.stringify({
+            ts: baseTs + 10_000,
+            stage: "hook_check",
+            session_hash: "s1",
+            current_input_tokens: 85_000,
+            recent_cache_hit_pct: 90,
+          }),
+          JSON.stringify({
+            ts: baseTs + 20_000,
+            stage: "hook_check",
+            session_hash: "s1",
+            current_input_tokens: 160_000,
+            recent_cache_hit_pct: 88,
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      const summary = await summarizeDay(date, [], {
+        agycraftTraceDir,
+        agyFastTraceDir,
+      });
+      expect(summary.compaction_events).toBe(1);
+      expect(summary.compaction_saved_tokens).toBe(120_000);
+      expect(summary.compaction_avg_drop_pct).toBe(60);
+      expect(summary.compaction_post_cache_hit_pct).toBe(89);
+      expect(summary.compaction_re_bloat_count).toBe(1);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

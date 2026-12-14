@@ -701,4 +701,67 @@ describe("hook-guard PreToolUse circuit breaker", () => {
     expect(rows[0]?.est_http_upload_bytes).toBeGreaterThan(0);
     expect(rows[0]?.est_http_download_bytes).toBe(1000);
   });
+
+  it("blocks high-watermark image reads and unbounded read_file in interactive >=150K sessions", async () => {
+    const stateFilePath = join(tempDir, "watchdog.json");
+    const transcriptPath = join(tempDir, "main-160k.jsonl");
+    await writeFile(
+      transcriptPath,
+      [
+        JSON.stringify({ role: "user", content: "check screenshot" }),
+        JSON.stringify({
+          role: "assistant",
+          timestamp: new Date(nowMs - 5000).toISOString(),
+          usage: {
+            input_tokens: 15_000,
+            cache_read_tokens: 145_000,
+            output_tokens: 300,
+          },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const imgDecision = await runHookGuard({
+      stateFilePath,
+      transcriptPath,
+      nowMs,
+      lang: "en",
+      stdinText: JSON.stringify({
+        toolCall: { name: "read_file", args: { Path: "/tmp/screenshot.png" } },
+      }),
+    });
+    expect(imgDecision.decision).toBe("force_ask");
+    if (imgDecision.decision === "force_ask") {
+      expect(imgDecision.reason).toContain("IMAGE_IN_MAIN_SESSION_GUARD");
+    }
+
+    const unboundedDecision = await runHookGuard({
+      stateFilePath,
+      transcriptPath,
+      nowMs: nowMs + 1000,
+      lang: "en",
+      stdinText: JSON.stringify({
+        toolCall: { name: "read_file", args: { Path: "/tmp/large.ts" } },
+      }),
+    });
+    expect(unboundedDecision.decision).toBe("force_ask");
+    if (unboundedDecision.decision === "force_ask") {
+      expect(unboundedDecision.reason).toContain("UNBOUNDED_READ_GUARD");
+    }
+
+    const boundedDecision = await runHookGuard({
+      stateFilePath,
+      transcriptPath,
+      nowMs: nowMs + 2000,
+      lang: "en",
+      stdinText: JSON.stringify({
+        toolCall: {
+          name: "read_file",
+          args: { Path: "/tmp/large.ts", StartLine: 1, EndLine: 120 },
+        },
+      }),
+    });
+    expect(boundedDecision).toEqual({ decision: "allow" });
+  });
 });

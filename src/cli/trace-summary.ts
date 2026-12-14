@@ -36,6 +36,11 @@ export interface DayTraceSummary {
   avg_turns_to_adopt: number | null;
   agycraft_hook_guards: number;
   subagent_guard_blocks: number;
+  compaction_events: number;
+  compaction_saved_tokens: number;
+  compaction_avg_drop_pct: number | null;
+  compaction_post_cache_hit_pct: number | null;
+  compaction_re_bloat_count: number;
   est_http_upload_mb: number;
   est_http_download_mb: number;
 }
@@ -225,19 +230,58 @@ export async function summarizeDay(
   let subagentGuardBlocks = 0;
   let estUploadBytes = 0;
   let estDownloadBytes = 0;
+  let compactionEvents = 0;
+  let compactionBeforeSum = 0;
+  let compactionSavedTokens = 0;
+  const compactTimestampsBySession = new Map<string, number[]>();
+  const hookChecksBySession = new Map<
+    string,
+    Array<{ ts: number; tokens: number; cacheHitPct: number }>
+  >();
 
   for (const row of agycraftRows) {
     const stage = typeof row.stage === "string" ? row.stage : "";
+    const sessionHash = typeof row.session_hash === "string" ? row.session_hash : "";
+    const tsVal = typeof row.ts === "number" && Number.isFinite(row.ts) ? row.ts : 0;
     if (stage === "hook_check") {
       hookChecks += 1;
       if (row.should_notify === true) {
         advicesNotified += 1;
       }
+      if (sessionHash && tsVal > 0) {
+        const list = hookChecksBySession.get(sessionHash) ?? [];
+        list.push({
+          ts: tsVal,
+          tokens:
+            typeof row.current_input_tokens === "number" &&
+            Number.isFinite(row.current_input_tokens)
+              ? row.current_input_tokens
+              : 0,
+          cacheHitPct:
+            typeof row.recent_cache_hit_pct === "number" &&
+            Number.isFinite(row.recent_cache_hit_pct)
+              ? row.recent_cache_hit_pct
+              : 0,
+        });
+        hookChecksBySession.set(sessionHash, list);
+      }
     } else if (stage === "lifecycle_outcome") {
       if (row.outcome === "compact_adopted") {
         advicesAdopted += 1;
+        compactionEvents += 1;
         if (typeof row.turns_to_adopt === "number" && Number.isFinite(row.turns_to_adopt)) {
           totalTurnsToAdopt += Math.max(0, row.turns_to_adopt);
+        }
+        if (typeof row.tokens_before === "number" && Number.isFinite(row.tokens_before)) {
+          compactionBeforeSum += Math.max(0, row.tokens_before);
+        }
+        if (typeof row.tokens_dropped === "number" && Number.isFinite(row.tokens_dropped)) {
+          compactionSavedTokens += Math.max(0, row.tokens_dropped);
+        }
+        if (sessionHash && tsVal > 0) {
+          const tsList = compactTimestampsBySession.get(sessionHash) ?? [];
+          tsList.push(tsVal);
+          compactTimestampsBySession.set(sessionHash, tsList);
         }
       }
     } else if (stage === "hook_guard") {
@@ -270,6 +314,33 @@ export async function summarizeDay(
       ? Math.round((totalTurnsToAdopt / advicesAdopted) * 10) / 10
       : null;
 
+  let postCacheSum = 0;
+  let postCacheSamples = 0;
+  let compactionReBloatCount = 0;
+  for (const [sessionHash, compactTsList] of compactTimestampsBySession.entries()) {
+    const checks = (hookChecksBySession.get(sessionHash) ?? []).sort(
+      (a, b) => a.ts - b.ts,
+    );
+    for (const compactTs of compactTsList) {
+      const postChecks = checks.filter((c) => c.ts >= compactTs).slice(0, 5);
+      for (const pc of postChecks.slice(0, 3)) {
+        postCacheSum += pc.cacheHitPct;
+        postCacheSamples += 1;
+      }
+      if (postChecks.some((pc) => pc.tokens >= 150_000)) {
+        compactionReBloatCount += 1;
+      }
+    }
+  }
+  const compactionAvgDropPct =
+    compactionBeforeSum > 0
+      ? Math.round((compactionSavedTokens / compactionBeforeSum) * 1000) / 10
+      : null;
+  const compactionPostCacheHitPct =
+    postCacheSamples > 0
+      ? Math.round((postCacheSum / postCacheSamples) * 10) / 10
+      : null;
+
   const fallbackUploadBytes =
     estUploadBytes > 0 ? estUploadBytes : usage.totalInputTokens * 4.5;
   const fallbackDownloadBytes =
@@ -298,6 +369,11 @@ export async function summarizeDay(
     avg_turns_to_adopt: avgTurnsToAdopt,
     agycraft_hook_guards: hookGuards,
     subagent_guard_blocks: subagentGuardBlocks,
+    compaction_events: compactionEvents,
+    compaction_saved_tokens: compactionSavedTokens,
+    compaction_avg_drop_pct: compactionAvgDropPct,
+    compaction_post_cache_hit_pct: compactionPostCacheHitPct,
+    compaction_re_bloat_count: compactionReBloatCount,
     est_http_upload_mb: Math.round((fallbackUploadBytes / (1024 * 1024)) * 100) / 100,
     est_http_download_mb: Math.round((fallbackDownloadBytes / (1024 * 1024)) * 100) / 100,
   };
@@ -417,6 +493,15 @@ export function formatTraceSummaryReport(report: TraceSummaryReport): string {
       "hook-guard 子代理拦截",
       String(base.subagent_guard_blocks),
       String(cur.subagent_guard_blocks),
+    ],
+    [
+      "/compact 减负 ROI (降幅/再膨胀)",
+      base.compaction_events > 0
+        ? `${formatTokensHuman(base.compaction_saved_tokens)} (-${base.compaction_avg_drop_pct ?? 0}%, re-bloat:${base.compaction_re_bloat_count})`
+        : "-",
+      cur.compaction_events > 0
+        ? `${formatTokensHuman(cur.compaction_saved_tokens)} (-${cur.compaction_avg_drop_pct ?? 0}%, re-bloat:${cur.compaction_re_bloat_count})`
+        : "-",
     ],
     [
       "估算 HTTP 上行流量",

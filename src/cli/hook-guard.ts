@@ -396,6 +396,56 @@ function checkShellGuard(
   return null;
 }
 
+function checkHighWatermarkReadGuard(
+  toolName: string,
+  args: Record<string, unknown>,
+  currentInputTokens: number,
+  isInteractive: boolean,
+  locale: SupportedLocale,
+): { reasonCode: string; message: string } | null {
+  if (!isInteractive || currentInputTokens < SUBAGENT_WARNING_TOKENS) {
+    return null;
+  }
+  const lowerTool = toolName.trim().toLowerCase();
+  if (lowerTool !== "read_file" && lowerTool !== "view_file" && lowerTool !== "read") {
+    return null;
+  }
+
+  const rawPath =
+    args.Path ?? args.path ?? args.AbsolutePath ?? args.file_path ?? args.filePath;
+  const targetPath = typeof rawPath === "string" ? rawPath.trim() : "";
+  const tokensK = Math.round(currentInputTokens / 1000);
+
+  if (targetPath && /\.(png|jpe?g|webp|gif|bmp|pdf)$/i.test(targetPath)) {
+    return {
+      reasonCode: "IMAGE_IN_MAIN_SESSION_GUARD",
+      message:
+        locale === "zh"
+          ? `IMAGE_IN_MAIN_SESSION_GUARD: 主会话上下文已达 ${tokensK}K（>=150K），直接读取图片/PDF 会击穿 Prompt Cache 并触发 3–7x TTFT 悬崖，请改派子代理读取并仅回传文本摘要。`
+          : `IMAGE_IN_MAIN_SESSION_GUARD: Main session context is at ${tokensK}K (>=150K). Reading images/PDFs here invalidates Prompt Cache and triggers a 3–7x TTFT cliff; delegate to a subagent returning text-only findings.`,
+    };
+  }
+
+  const hasRangeBounds =
+    args.StartLine !== undefined ||
+    args.EndLine !== undefined ||
+    args.start_line !== undefined ||
+    args.end_line !== undefined ||
+    args.offset !== undefined ||
+    args.limit !== undefined;
+  if (!hasRangeBounds) {
+    return {
+      reasonCode: "UNBOUNDED_READ_GUARD",
+      message:
+        locale === "zh"
+          ? `UNBOUNDED_READ_GUARD: 主会话上下文已达 ${tokensK}K（>=150K），无行号范围读取 (${toolName}) 易引发上下文膨胀；请先用 quick_outline 定位，或传入 StartLine/EndLine（<=200 行）分段读取。`
+          : `UNBOUNDED_READ_GUARD: Main session context is at ${tokensK}K (>=150K). Unbounded ${toolName} risks context bloat; use quick_outline first or pass StartLine/EndLine (<=200 lines).`,
+    };
+  }
+
+  return null;
+}
+
 function isUserLine(parsed: Record<string, unknown>): boolean {
   const role = typeof parsed.role === "string" ? parsed.role.toLowerCase() : "";
   const eventType =
@@ -850,6 +900,19 @@ export async function runHookGuardFormatted(
               : `COMPACT_NOW: Main session context reached ${Math.round(metrics.current_input_tokens / 1000)}K (>=400K circuit breaker); run /compact or start a new session immediately.`,
           ),
           "MAIN_CRITICAL_BLOCK",
+        );
+      }
+      const readGuard = checkHighWatermarkReadGuard(
+        parsedCall.toolName,
+        parsedCall.args,
+        metrics.current_input_tokens,
+        metrics.is_interactive,
+        locale,
+      );
+      if (readGuard) {
+        return await finalize(
+          forceAskDecision(readGuard.message),
+          readGuard.reasonCode,
         );
       }
       return await finalize(allowDecision(), decision.reason_code);

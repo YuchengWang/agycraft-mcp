@@ -5,6 +5,20 @@ All notable changes to `agycraft-mcp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.7] - 2026-12-14
+
+### Added
+
+- **High-Watermark Read & Image Guards (`src/cli/hook-guard.ts`, `tests/hook-guard.test.ts`)**: Added `checkHighWatermarkReadGuard` for interactive `>=150K` sessions to block direct image/PDF `read_file` calls (`IMAGE_IN_MAIN_SESSION_GUARD`) and unbounded `read_file` calls without line ranges (`UNBOUNDED_READ_GUARD`).
+- **Live KV Cache Warmth Tag & Handoff Check (`src/analyzers/session-lifecycle.ts`, `src/cli/hook-check.ts`)**: Added `formatLifecycleTelemetryTag` (`[ctx | cache WARM/COOLING/COLD | idle | turns]`) to lifecycle notices and `hasRecentHandoffFile` to verify `tmp/handoff*.md` before `SUGGEST_NEW_SESSION` / `URGENT_ROTATE`.
+- **`/compact` ROI Metrics (`src/cli/trace-summary.ts`, `tests/trace-and-bloat.test.ts`)**: Added `compaction_events`, `compaction_saved_tokens`, `compaction_avg_drop_pct`, `compaction_post_cache_hit_pct`, and `compaction_re_bloat_count` to `summarizeDay` and `formatTraceSummaryReport`.
+- **Zombie MCP Utilization Audit (`src/analyzers/mcp-audit.ts`, `src/cli/mcp-audit.ts`, `tests/mcp-audit.test.ts`)**: Correlated 7-day `hook_guard` trace tool usage with static MCP schemas to flag `0 calls/7d` heavy/enabled servers (`mcp_zombie_server`).
+- **GitHub Star Hint & User Guide (`src/cli/doctor.ts`, `USER_GUIDE.md`)**: Added a lightweight GitHub Star footer to `doctor` / `doctor --cost` and extracted prompt recipes, guardrails, and CLI/MCP reference tables into `USER_GUIDE.md`.
+
+### Changed
+
+- **Focused Scope on Antigravity (`agy`) (`README.md`)**: Narrowed `README.md` to a minimal 3-step `Quick Start` and `agy`-only scope statement (removing cross-platform capability tables and noting that other environments have not been strictly tested).
+
 ## [0.4.6] - 2026-12-12
 
 ### Added
