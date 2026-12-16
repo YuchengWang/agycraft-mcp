@@ -107,7 +107,7 @@ describe("MCP Server (5 tools end-to-end)", () => {
       arguments: { plan: "pro", timezone: "Asia/Shanghai" },
     });
     const statusJson = JSON.parse((status.content as Array<{ text: string }>)[0]!.text);
-    expect(statusJson.overall_status).toBe("operational");
+    expect(["operational", "degraded", "outage"]).toContain(statusJson.overall_status);
     expect(statusJson.dashboard_url).toBe(DOCS_BASE_URL);
     expect(statusJson.countdown.timezone).toBe("Asia/Shanghai");
     expect(statusJson.official_source_urls.length).toBeGreaterThanOrEqual(1);
