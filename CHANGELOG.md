@@ -5,6 +5,17 @@ All notable changes to `agycraft-mcp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.8] - 2026-12-20
+
+### Changed
+
+- **Snapshot Sync Observability (`.github/workflows/sync-snapshots.yml`)**: Added a `Print model availability diff summary` step before running verification tests so upstream `availability.products` removals or additions (e.g. `agy` tag changes) are immediately visible in Actions logs.
+- **Publish Workflow Serialization & Release SOP (`.github/workflows/publish.yml`, `AGENTS.md`)**: Serialized `publish.yml` via `concurrency.group: publish-release` (`cancel-in-progress: false`) and documented the `develop -> main` release and `sync-snapshots` PR approval SOP in `AGENTS.md`.
+
+### Fixed
+
+- **Snapshot Status Assertion (`tests/server.test.ts`)**: Relaxed the bundled snapshot test to accept valid non-operational `overall_status` values (PR #28).
+
 ## [0.4.7] - 2026-12-14
 
 ### Added
