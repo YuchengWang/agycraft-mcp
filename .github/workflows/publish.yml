@@ -11,6 +11,10 @@ permissions:
   id-token: write
   contents: write
 
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
+
 jobs:
   publish:
     runs-on: ubuntu-latest

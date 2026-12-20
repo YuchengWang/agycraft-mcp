@@ -97,6 +97,38 @@ jobs:
         if: steps.sync.outputs.changed == 'true'
         run: pnpm install --frozen-lockfile
 
+      - name: Print model availability diff summary
+        if: steps.sync.outputs.changed == 'true'
+        run: |
+          node -e '
+            const cp = require("node:child_process");
+            const fs = require("node:fs");
+            try {
+              const prev = JSON.parse(cp.execSync("git show HEAD:snapshots/models.json", { encoding: "utf8" }));
+              const next = JSON.parse(fs.readFileSync("snapshots/models.json", "utf8"));
+              const diffs = [];
+              for (const pm of prev.models || []) {
+                const nm = (next.models || []).find((m) => m.id === pm.id);
+                if (!nm) {
+                  diffs.push(`REMOVED ${pm.id}`);
+                  continue;
+                }
+                const pp = (pm.availability?.products || []).join(",");
+                const np = (nm.availability?.products || []).join(",");
+                if (pp !== np) {
+                  diffs.push(`PRODUCTS ${pm.id}: [${pp}] -> [${np}]`);
+                }
+              }
+              if (diffs.length > 0) {
+                console.log("Model availability changes detected:\n" + diffs.join("\n"));
+              } else {
+                console.log("No model availability.products changes.");
+              }
+            } catch (err) {
+              console.warn("Skipped availability diff:", err.message);
+            }
+          '
+
       - name: Verify snapshots against typecheck, tests, and build
         if: steps.sync.outputs.changed == 'true'
         run: pnpm typecheck && pnpm test && pnpm build
