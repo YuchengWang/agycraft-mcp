@@ -19,6 +19,11 @@ import {
 } from "../analyzers/rules-hygiene.js";
 import { analyzeMcpAudit } from "../analyzers/mcp-audit.js";
 import {
+  collectAnomalySummary,
+  formatAnomalySummaryLines,
+  type AnomalySummaryReport,
+} from "../analyzers/anomaly-summary.js";
+import {
   extractTranscriptTailLifecycleMetrics,
   findLatestTranscriptPath,
 } from "./hook-check.js";
@@ -84,6 +89,7 @@ export interface DoctorReport {
   geminiignore_template: string;
   rules_and_skills_audit?: RulesAndSkillsAuditReport;
   mcp_audit?: DoctorMcpAuditSummary;
+  anomaly_summary?: AnomalySummaryReport;
 }
 
 export interface DoctorOptions {
@@ -903,6 +909,41 @@ export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> 
     }
   }
 
+  // 9.5 Anomaly offline summary & optional agy-fast bridge probe
+  const anomalySummary = await collectAnomalySummary({
+    homeDir: home,
+    env,
+    nowMs: options?.nowMs,
+    locale,
+  });
+  if (
+    anomalySummary.active_count > 0 ||
+    anomalySummary.total_markers > 0 ||
+    anomalySummary.agy_fast_bridge.detected
+  ) {
+    const bridge = anomalySummary.agy_fast_bridge;
+    const severity: CheckSeverity =
+      anomalySummary.active_count > 0
+        ? "warn"
+        : bridge.detected && bridge.status === "degraded"
+          ? "warn"
+          : anomalySummary.total_markers > 0
+            ? "info"
+            : "ok";
+    const fixHint =
+      anomalySummary.active_count > 0
+        ? "Review recent TTFT spikes, KV cache drops, or 429 limits before continuing heavy turns."
+        : (bridge.recommendation ?? undefined);
+    checks.push({
+      id: "anomaly_bridge_summary",
+      category: "context_hygiene",
+      severity,
+      title: `Anomaly summary: ${anomalySummary.active_count} active / ${anomalySummary.expired_count} expired${bridge.detected ? ` (agy-fast: ${bridge.status})` : ""}`,
+      detail: `${anomalySummary.state_dir_label}${bridge.detected ? ` — ${bridge.message}` : ""}`,
+      ...(fixHint ? { fix_hint: fixHint } : {}),
+    });
+  }
+
   // 10. Safety guardrail check
   checks.push({
     id: "git_safety_guardrail",
@@ -929,6 +970,7 @@ export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> 
     geminiignore_template: GEMINIIGNORE_TEMPLATE,
     rules_and_skills_audit: rulesAndSkillsAudit,
     mcp_audit: mcpAuditSummary,
+    anomaly_summary: anomalySummary,
   };
 }
 
@@ -990,6 +1032,17 @@ export function formatDoctorReport(report: DoctorReport): string {
         lines.push(`    * ${rec}`);
       }
     }
+  }
+
+  const anomaly = report.anomaly_summary;
+  if (
+    anomaly &&
+    (anomaly.total_markers > 0 ||
+      anomaly.active_count > 0 ||
+      anomaly.agy_fast_bridge.detected)
+  ) {
+    lines.push("");
+    lines.push(...formatAnomalySummaryLines(anomaly, "en"));
   }
 
   lines.push("", GITHUB_STAR_HINT);

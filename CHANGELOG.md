@@ -5,6 +5,25 @@ All notable changes to `agycraft-mcp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.9] - 2026-12-22
+
+### Added
+
+- **Tool Efficiency & Duplicate-Read Audit (`src/analyzers/tool-efficiency.ts`, `src/analyzers/antipatterns.ts`, `tests/tool-efficiency.test.ts`)**: Added `analyzeToolEfficiency` and `buildToolEfficiencyRecommendations` (with optional `toolEvents` integration on `analyzeAntipatterns`, keeping existing behavior 100% unchanged when omitted) to audit:
+  - **Interval-containment duplicate reads** (`interval_duplicate_read`) within a 60m window and consecutive full reads, with hashed path redaction (`redactFilePath`) and token waste estimates.
+  - **Serial fragment calls** (`serial_fragment_calls`) tracking unbatched `run_command` / `read_file` streaks.
+  - **Noisy command bloat** (`noisy_command_bloat`) flagging high-output commands missing compact flags (`--stat`, `--quiet`, `--short`, `head`, `tail`, `compact`).
+  - **MCP status polling storms** (`mcp_polling_storm`) scoped to status/lifecycle polling tools (`manage_task`, `manage_subagents`, `poll_*`, `*_status`, and explicit status `list_*` allowlist) with argument-aware deduplication to avoid false positives on directory/resource listing.
+  - **Subagent model routing mismatch** (`subagent_model_routing_mismatch`) auditing lightweight/mechanical tasks routed to `inherit` or heavy models.
+- **Rule Section Duplicate & Lazy-Load Audit (`src/analyzers/rules-section-audit.ts`, `src/analyzers/rules-hygiene.ts`, `tests/rules-section-audit.test.ts`)**: Added `analyzeRuleSections` and `buildSectionAuditChecks` to detect cross-file duplicate Markdown sections/paragraphs (`rule_section_duplicate`, e.g. repeated `Quick Schemas` blocks), identify heavy resident blocks suited for lazy-loaded skills/references (`rule_lazy_load_candidate`: large fenced code blocks, large tables, long troubleshooting/reference sections), estimate deduplicated resident token savings (`estimated_resident_savings_tokens`), and redact paths/keys/emails from snippets and headings.
+- **Anomaly Rollup Summary & Optional `agy-fast` Bridge Check (`src/analyzers/anomaly-summary.ts`, `src/cli/doctor.ts`, `src/cli/trace-summary.ts`, `tests/anomaly-summary.test.ts`)**: Added read-only `collectAnomalySummary` and `formatAnomalySummaryLines` to summarize active/expired `*.anomaly.json` markers (`ttft_spike`, `cache_collapse`, `rate_limit_429`) without exposing session filenames or absolute paths, and optionally verify local `agy-fast` plugin bridge readiness (zero coupling, silent when not installed). Also added `anomalyStateDir`, `homeDir`, and `env` overrides to `TraceSummaryOptions`.
+- **GitHub Release Tarball & Checksums (`.github/workflows/publish.yml`)**: Attached `npm pack` `.tgz` tarball and `SHA256SUMS.txt` (staged under `${RUNNER_TEMP}/release-assets`) when creating future GitHub Releases.
+
+### Fixed
+
+- **Test Environment Isolation (`tests/trace-and-bloat.test.ts`)**: Isolated `AGYCRAFT_CONFIG_DIR` and `AGY_FAST_STATE_DIR` to a temp directory during the `trace-summary` CLI integration test so local test runs do not scan the host's live `usage.jsonl`.
+- **Review Hardening & `agy-fast`-Optional Neutrality (`src/analyzers/antipatterns.ts`, `src/analyzers/tool-efficiency.ts`, `src/analyzers/rules-section-audit.ts`, `src/analyzers/anomaly-summary.ts`, `src/cli/trace-summary.ts`)**: Prevented `channel_reports` from inheriting global `toolEvents`, enforced `Number.isFinite` on numeric timestamp/turn checks, tightened `~user/` and `C:/...` path redaction (including section headings), ensured `detectHooksSignal` checks `hooks/hooks.json` when root `hooks.json` has no matching signal, made `serial_fragment_calls` recommendations tool-neutral (no `agy-fast` assumption), and hid `agy-fast` counts in the `trace-summary` Daily Receipt when `agy_fast_blocks === 0`.
+
 ## [0.4.8] - 2026-12-20
 
 ### Changed

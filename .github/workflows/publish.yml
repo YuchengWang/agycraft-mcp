@@ -127,8 +127,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           VERSION="${{ steps.npm_check.outputs.version }}"
+          ASSET_DIR="${RUNNER_TEMP}/release-assets"
+          mkdir -p "$ASSET_DIR"
+          TARBALL="$(npm pack --pack-destination "$ASSET_DIR" --silent)"
+          (cd "$ASSET_DIR" && sha256sum "$TARBALL" > SHA256SUMS.txt)
           if gh release view "v${VERSION}" >/dev/null 2>&1; then
             echo "GitHub release v${VERSION} already exists; skipping."
           else
-            gh release create "v${VERSION}" --target "$GITHUB_SHA" --title "v${VERSION}" --generate-notes
+            gh release create "v${VERSION}" \
+              "${ASSET_DIR}/${TARBALL}" \
+              "${ASSET_DIR}/SHA256SUMS.txt" \
+              --target "$GITHUB_SHA" \
+              --title "v${VERSION}" \
+              --generate-notes
           fi

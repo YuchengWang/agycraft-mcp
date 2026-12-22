@@ -2,6 +2,13 @@ import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join, relative } from "node:path";
 import type { SupportedLocale } from "../i18n.js";
+import {
+  analyzeRuleSections,
+  buildSectionAuditChecks,
+  type LazyLoadCandidate,
+  type RuleSectionDocument,
+  type RuleSectionDuplicate,
+} from "./rules-section-audit.js";
 
 export type RuleScope =
   | "global_rule"
@@ -57,7 +64,9 @@ export interface RulesHygieneCheckSummary {
     | "rules_bloat"
     | "skill_frontmatter_bloat"
     | "rule_shadow_duplicate"
-    | "skill_body_oversize";
+    | "skill_body_oversize"
+    | "rule_section_duplicate"
+    | "rule_lazy_load_candidate";
   severity: AuditSeverity;
   title: string;
   detail: string;
@@ -92,6 +101,9 @@ export interface RulesAndSkillsAuditReport {
   top_resident_items: AuditedRuleOrSkillItem[];
   shadow_duplicates: RuleShadowDuplicate[];
   oversize_skills: OversizeSkillFinding[];
+  section_duplicates?: RuleSectionDuplicate[];
+  lazy_load_candidates?: LazyLoadCandidate[];
+  estimated_resident_savings_tokens?: number;
   recommendations: string[];
 }
 
@@ -695,6 +707,7 @@ export async function analyzeRulesAndSkillsHygiene(
   let deduplicatedSymlinks = 0;
 
   const parsedRules: ParsedRuleFile[] = [];
+  const ruleSectionDocs: RuleSectionDocument[] = [];
   const allItems: AuditedRuleOrSkillItem[] = [];
   const oversizeSkills: OversizeSkillFinding[] = [];
 
@@ -750,6 +763,7 @@ export async function analyzeRulesAndSkillsHygiene(
         normalizedLines: lines,
         rawNormalizedHash,
       });
+      ruleSectionDocs.push({ label: candidate.label, content });
     } else {
       const parsed = splitSkillFrontmatter(content);
       const fmEst = estimateTokens(parsed.frontmatter);
@@ -957,6 +971,12 @@ export async function analyzeRulesAndSkillsHygiene(
     );
   }
 
+  const sectionAudit = analyzeRuleSections(ruleSectionDocs, { locale });
+  const sectionChecks = buildSectionAuditChecks(sectionAudit, locale);
+  if (sectionChecks.length > 0) {
+    checks.push(...sectionChecks);
+  }
+
   return {
     locale,
     thresholds: {
@@ -985,6 +1005,18 @@ export async function analyzeRulesAndSkillsHygiene(
     top_resident_items: topResidentItems,
     shadow_duplicates: shadowDuplicates,
     oversize_skills: oversizeSkills,
+    ...(sectionAudit.section_duplicates.length > 0
+      ? { section_duplicates: sectionAudit.section_duplicates }
+      : {}),
+    ...(sectionAudit.lazy_load_candidates.length > 0
+      ? { lazy_load_candidates: sectionAudit.lazy_load_candidates }
+      : {}),
+    ...(sectionAudit.estimated_resident_savings_tokens > 0
+      ? {
+          estimated_resident_savings_tokens:
+            sectionAudit.estimated_resident_savings_tokens,
+        }
+      : {}),
     recommendations,
   };
 }

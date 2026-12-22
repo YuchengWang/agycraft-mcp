@@ -16,6 +16,12 @@ import { estimateTokenCosts } from "./token-window.js";
 import { evaluateSessionLifecycle } from "./session-lifecycle.js";
 
 import { getLocalizedBehavior, type SupportedLocale } from "../i18n.js";
+import {
+  analyzeToolEfficiency,
+  buildToolEfficiencyRecommendations,
+  type ToolEfficiencyInput,
+  type ToolEfficiencyReport,
+} from "./tool-efficiency.js";
 
 export interface SavingRecommendation {
   id: string;
@@ -37,7 +43,11 @@ export interface SavingRecommendation {
     | "sonar_background_spend_spike"
     | "subagent_context_bloat"
     | "large_tool_payload_bloat"
-    | "multimodal_history_bloat";
+    | "multimodal_history_bloat"
+    | "interval_duplicate_read"
+    | "serial_fragment_calls"
+    | "noisy_command_bloat"
+    | "mcp_polling_storm";
   title: string;
   evidence: string;
   action: string;
@@ -86,6 +96,7 @@ export interface SavingRecommendationsReport {
   note?: string;
   behavior_summary: BehaviorSummary;
   executive_summary: string;
+  tool_efficiency?: ToolEfficiencyReport;
   channel_reports?: Record<string, SavingRecommendationsReport>;
 }
 
@@ -115,6 +126,7 @@ export function analyzeAntipatterns(
     channels?: ChannelsSnapshot | ChannelRegistry;
     nowMs?: number;
     locale?: SupportedLocale;
+    toolEvents?: ToolEfficiencyInput;
   },
 ): SavingRecommendationsReport {
   const window = options?.window ?? "24h";
@@ -734,6 +746,13 @@ export function analyzeAntipatterns(
   // 9. Subagent & Sonar fine-grained diagnostics (v0.3.0)
   collectSubagentAndSonarRecommendations(filtered, options?.models ?? [], locale, recs);
 
+  // 10. Optional tool efficiency offline audit
+  let toolEfficiency: ToolEfficiencyReport | undefined;
+  if (options?.toolEvents !== undefined) {
+    toolEfficiency = analyzeToolEfficiency(options.toolEvents, { locale });
+    recs.push(...buildToolEfficiencyRecommendations(toolEfficiency, locale));
+  }
+
   const hasTelemetry = filtered.some(
     (r) =>
       r.input_tokens > 0 ||
@@ -937,6 +956,7 @@ export function analyzeAntipatterns(
           authMode: chId,
           channels: registry,
           hourlyBuckets: undefined,
+          toolEvents: undefined,
         });
       }
     }
@@ -955,6 +975,7 @@ export function analyzeAntipatterns(
     ...(note ? { note } : {}),
     behavior_summary: behaviorSummary,
     executive_summary: executiveSummary,
+    ...(toolEfficiency ? { tool_efficiency: toolEfficiency } : {}),
     ...(channelReports ? { channel_reports: channelReports } : {}),
   };
 }

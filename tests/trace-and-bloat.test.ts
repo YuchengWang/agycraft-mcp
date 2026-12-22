@@ -187,12 +187,20 @@ describe("Trace Logger, Payload/Multimodal Bloat Antipatterns, and trace-summary
       "utf8",
     );
 
+    const isolatedConfigDir = join(tempDir, "agycraft-config");
+    const isolatedStateDir = join(tempDir, "agyfast-state");
+    await mkdir(isolatedConfigDir, { recursive: true });
+    await mkdir(isolatedStateDir, { recursive: true });
+
     const report = await runTraceSummary({
       date: "2026-12-08",
       baseline: "2026-12-07",
       agycraftTraceDir,
       agyFastTraceDir,
       usageLogPath,
+      anomalyStateDir: isolatedStateDir,
+      homeDir: tempDir,
+      env: { AGY_FAST_STATE_DIR: isolatedStateDir },
     });
 
     expect(report.current.usage_requests).toBe(2);
@@ -213,9 +221,15 @@ describe("Trace Logger, Payload/Multimodal Bloat Antipatterns, and trace-summary
     expect(formatted).toContain("2026-12-08 vs baseline 2026-12-07");
     expect(formatted).toContain("log_guard=1");
 
-    // CLI integration check
+    // CLI integration check (isolate env so real host usage.jsonl / state dir are never read)
+    const prevTraceDir = process.env.AGYCRAFT_TRACE_DIR;
+    const prevFastTraceDir = process.env.AGY_FAST_TRACE_DIR;
+    const prevConfigDir = process.env.AGYCRAFT_CONFIG_DIR;
+    const prevStateDir = process.env.AGY_FAST_STATE_DIR;
     process.env.AGYCRAFT_TRACE_DIR = agycraftTraceDir;
     process.env.AGY_FAST_TRACE_DIR = agyFastTraceDir;
+    process.env.AGYCRAFT_CONFIG_DIR = isolatedConfigDir;
+    process.env.AGY_FAST_STATE_DIR = isolatedStateDir;
     const origLog = console.log;
     let captured = "";
     console.log = (s: string) => {
@@ -232,6 +246,14 @@ describe("Trace Logger, Payload/Multimodal Bloat Antipatterns, and trace-summary
       ]);
     } finally {
       console.log = origLog;
+      if (prevTraceDir === undefined) delete process.env.AGYCRAFT_TRACE_DIR;
+      else process.env.AGYCRAFT_TRACE_DIR = prevTraceDir;
+      if (prevFastTraceDir === undefined) delete process.env.AGY_FAST_TRACE_DIR;
+      else process.env.AGY_FAST_TRACE_DIR = prevFastTraceDir;
+      if (prevConfigDir === undefined) delete process.env.AGYCRAFT_CONFIG_DIR;
+      else process.env.AGYCRAFT_CONFIG_DIR = prevConfigDir;
+      if (prevStateDir === undefined) delete process.env.AGY_FAST_STATE_DIR;
+      else process.env.AGY_FAST_STATE_DIR = prevStateDir;
     }
     const parsedOut = JSON.parse(captured) as { date: string; baseline: string };
     expect(parsedOut.date).toBe("2026-12-08");
