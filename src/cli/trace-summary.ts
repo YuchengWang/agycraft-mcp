@@ -5,6 +5,11 @@ import { readUsageRecords, type UsageRecord } from "../collectors/agy-hook.js";
 import { detectAuthContext } from "../collectors/auth-detector.js";
 import { queryRollups } from "../storage/rollups.js";
 import { formatShanghaiDate, getTraceDir } from "../utils/trace-logger.js";
+import {
+  collectAnomalySummary,
+  formatAnomalySummaryLines,
+  type AnomalySummaryReport,
+} from "../analyzers/anomaly-summary.js";
 
 export interface TraceSummaryOptions {
   date?: string;
@@ -12,6 +17,9 @@ export interface TraceSummaryOptions {
   agycraftTraceDir?: string;
   agyFastTraceDir?: string;
   usageLogPath?: string;
+  anomalyStateDir?: string;
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
   nowMs?: number;
 }
 
@@ -59,6 +67,7 @@ export interface TraceSummaryReport {
   baseline: string;
   current: DayTraceSummary;
   baseline_summary: DayTraceSummary;
+  anomaly_summary?: AnomalySummaryReport;
 }
 
 export function getAgyFastTraceDir(): string {
@@ -427,11 +436,20 @@ export async function runTraceSummary(
     }),
   ]);
 
+  const anomalySummary = await collectAnomalySummary({
+    nowMs,
+    locale: "zh",
+    ...(options?.anomalyStateDir ? { stateDir: options.anomalyStateDir } : {}),
+    ...(options?.homeDir ? { homeDir: options.homeDir } : {}),
+    ...(options?.env ? { env: options.env } : {}),
+  });
+
   return {
     date,
     baseline,
     current,
     baseline_summary: baselineSummary,
+    anomaly_summary: anomalySummary,
   };
 }
 
@@ -527,14 +545,23 @@ export function formatTraceSummaryReport(report: TraceSummaryReport): string {
   }
 
   const totalBlocks = cur.subagent_guard_blocks + cur.agy_fast_blocks;
+  const blockDetail =
+    cur.agy_fast_blocks > 0
+      ? `${cur.subagent_guard_blocks} subagent, ${cur.agy_fast_blocks} agy-fast`
+      : `${cur.subagent_guard_blocks} subagent`;
   lines.push(
     "",
     `╭─ agycraft-mcp Daily Receipt (${report.date} · 100% local) ──────────────`,
     `│ Requests: ${cur.usage_requests.toLocaleString()} | Tokens: ${formatTokensHuman(cur.total_input_tokens)} | Avg: ${formatTokensHuman(cur.avg_input_tokens)}/req | KV Hit: ${cur.cache_hit_rate_pct}%`,
-    `│ Guardrails: ${totalBlocks} blocks (${cur.subagent_guard_blocks} subagent, ${cur.agy_fast_blocks} agy-fast) | Upload: ${cur.est_http_upload_mb} MB`,
+    `│ Guardrails: ${totalBlocks} blocks (${blockDetail}) | Upload: ${cur.est_http_upload_mb} MB`,
     "│ Share your stats: npx -y agycraft-mcp@latest wrapped",
     "╰───────────────────────────────────────────────────────────────────────",
   );
+
+  const anomaly = report.anomaly_summary;
+  if (anomaly && (anomaly.total_markers > 0 || anomaly.active_count > 0)) {
+    lines.push("", ...formatAnomalySummaryLines(anomaly, "zh"));
+  }
 
   return lines.join("\n");
 }

@@ -43,6 +43,7 @@ import { formatWrappedReport, runWrapped } from "./cli/wrapped.js";
 import { runUpgrade } from "./cli/upgrade.js";
 import { clearLocalData } from "./cli/clear-local-data.js";
 import { appendUsageRecord } from "./collectors/agy-hook.js";
+import { evaluateAndWriteAnomaly } from "./utils/anomaly-bridge.js";
 import { startStdioServer } from "./server.js";
 
 async function readStdinText(): Promise<string> {
@@ -861,6 +862,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
       try {
         const parsed = JSON.parse(raw) as Record<string, unknown>;
         await appendUsageRecord(parsed);
+        await evaluateAndWriteAnomaly(parsed).catch(() => {});
       } catch {
         // Ignore malformed stdin payloads silently so hooks never break AGY turns
       }
