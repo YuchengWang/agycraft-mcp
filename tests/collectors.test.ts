@@ -104,6 +104,120 @@ describe("Collectors", () => {
     expect(records[0]?.product).toBe("gemini-cli");
   });
 
+  it("parses Gemini CLI 0.43+ multi-line pretty-printed JSON objects with event.timestamp and hrTime", async () => {
+    const otelPath = join(tempDir, "telemetry_stats_pretty.jsonl");
+    const content = [
+      JSON.stringify(
+        {
+          hrTime: [1798000480, 101000000],
+          attributes: {
+            "event.name": "gemini_cli.onboarding.start",
+            "event.timestamp": "2026-12-23T04:34:40.100Z",
+          },
+        },
+        null,
+        2,
+      ),
+      JSON.stringify(
+        {
+          hrTime: [1798000485, 500000000],
+          attributes: {
+            "session.id": "sess-pretty-1",
+            "event.name": "gemini_cli.api_response",
+            "event.timestamp": "2026-12-23T04:34:45.500Z",
+            "gen_ai.request.model": "gemini-2.5-pro",
+            "gen_ai.usage.input_tokens": 1200,
+            "gen_ai.usage.cache_read_input_tokens": 400,
+            "gen_ai.usage.output_tokens": 250,
+          },
+        },
+        null,
+        2,
+      ),
+      JSON.stringify(
+        {
+          hrTime: [1798000490, 0],
+          attributes: {
+            "session.id": "sess-pretty-2",
+            "gen_ai.request.model": "gemini-2.5-flash",
+            "gen_ai.usage.input_tokens": 300,
+            "gen_ai.usage.output_tokens": 50,
+          },
+        },
+        null,
+        2,
+      ),
+    ].join("\n");
+    await writeFile(otelPath, content, "utf8");
+
+    const records = await readGeminiOtelRecords({ otelPath });
+    expect(records).toHaveLength(2);
+    expect(records[0]?.ts).toBe("2026-12-23T04:34:45.500Z");
+    expect(records[0]?.model).toBe("gemini-2.5-pro");
+    expect(records[0]?.input_tokens).toBe(1200);
+    expect(records[0]?.cache_read_tokens).toBe(400);
+    expect(records[0]?.output_tokens).toBe(250);
+    expect(records[1]?.ts).toBe(new Date(1798000490 * 1000).toISOString());
+    expect(records[1]?.model).toBe("gemini-2.5-flash");
+  });
+
+  it("deduplicates paired gemini_cli.api_response and gen_ai.client.inference.operation.details events", async () => {
+    const otelPath = join(tempDir, "telemetry_stats_dedupe.jsonl");
+    const content = [
+      JSON.stringify(
+        {
+          attributes: {
+            "session.id": "sess-dedupe-1",
+            "event.name": "gemini_cli.api_response",
+            "event.timestamp": "2026-12-23T04:40:55.110Z",
+            model: "gemini-3-flash-preview",
+            input_token_count: 13287,
+            output_token_count: 39,
+            thoughts_token_count: 315,
+          },
+        },
+        null,
+        2,
+      ),
+      JSON.stringify(
+        {
+          attributes: {
+            "session.id": "sess-dedupe-1",
+            "event.name": "gen_ai.client.inference.operation.details",
+            "event.timestamp": "2026-12-23T04:40:55.110Z",
+            "gen_ai.request.model": "gemini-3-flash-preview",
+            "gen_ai.usage.input_tokens": 13287,
+            "gen_ai.usage.output_tokens": 39,
+          },
+        },
+        null,
+        2,
+      ),
+      // Unpaired inference details event from another call should still be kept
+      JSON.stringify(
+        {
+          attributes: {
+            "session.id": "sess-dedupe-2",
+            "event.name": "gen_ai.client.inference.operation.details",
+            "event.timestamp": "2026-12-23T04:41:00.000Z",
+            "gen_ai.request.model": "gemini-3-flash-preview",
+            "gen_ai.usage.input_tokens": 500,
+            "gen_ai.usage.output_tokens": 50,
+          },
+        },
+        null,
+        2,
+      ),
+    ].join("\n");
+    await writeFile(otelPath, content, "utf8");
+
+    const records = await readGeminiOtelRecords({ otelPath });
+    expect(records).toHaveLength(2);
+    expect(records[0]?.input_tokens).toBe(13287);
+    expect(records[0]?.thinking_tokens).toBe(315);
+    expect(records[1]?.input_tokens).toBe(500);
+  });
+
   it("detects consecutive tool failure loops and /compact events in transcript.jsonl", () => {
     const lines = [
       JSON.stringify({ role: "user" }),

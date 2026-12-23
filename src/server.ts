@@ -1215,7 +1215,7 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
     "audit_environment",
     {
       description:
-        "Run a 100% local, read-only static audit of MCP server configurations (AGY, Claude Code, Codex, Cursor), per-turn lazy manifest vs full-schema token overhead, dead local entrypoints, global/project shadow duplicates, stale schema caches, and workspace rules/skills hygiene — without spawning MCP subprocesses or reading secrets. Returns `status`, `summary`, `mcp_summary`, `rules_hygiene`, `mcp_checks`, `doctor_issues`, and `recommendations` (plus full server/cache arrays when `include_details` is true). Use this tool for static config and schema hygiene auditing; use `get_saving_recommendations` instead for runtime session log, token snowball, or polling loop diagnostics.",
+        "Run a 100% local, read-only static audit of MCP server configurations (AGY, Claude Code, Codex, Cursor), per-turn lazy manifest vs full-schema token overhead, dead local entrypoints, global/project shadow duplicates, stale schema caches, AGY usage hook / Gemini CLI OTel telemetry health, and workspace rules/skills hygiene — without spawning MCP subprocesses or reading secrets. Returns `status`, `summary`, `mcp_summary`, `rules_hygiene`, `telemetry_health`, `mcp_checks`, `doctor_issues`, and `recommendations` (plus full server/cache arrays when `include_details` is true). Use this tool for static config and schema hygiene auditing; use `get_saving_recommendations` instead for runtime session log, token snowball, or polling loop diagnostics.",
       inputSchema: {
         cwd: z
           .string()
@@ -1246,7 +1246,13 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
       const effectiveLocale = resolveLocale(lang);
       const targetCwd = cwd ?? process.cwd();
       const [doctorReport, mcpReport] = await Promise.all([
-        runDoctor({ cwd: targetCwd, lang: effectiveLocale, skipBinaryChecks: true }),
+        runDoctor({
+          cwd: targetCwd,
+          lang: effectiveLocale,
+          skipBinaryChecks: true,
+          usageLogPath: deps.usageLogPath,
+          geminiOtelPath: deps.geminiOtelPath,
+        }),
         runMcpAudit({ cwd: targetCwd, lang: effectiveLocale }),
       ]);
 
@@ -1289,6 +1295,12 @@ export function createAgycraftServer(deps: ServerDependencies = {}): McpServer {
               skill_frontmatter_tokens:
                 doctorReport.rules_and_skills_audit.totals.skill_frontmatter_tokens,
               total_resident_tokens: doctorReport.rules_and_skills_audit.totals.resident_tokens,
+            }
+          : null,
+        telemetry_health: doctorReport.telemetry_health
+          ? {
+              agy_hook: doctorReport.telemetry_health.agy_hook,
+              gemini_otel: doctorReport.telemetry_health.gemini_otel,
             }
           : null,
         mcp_checks: mcpReport.checks,

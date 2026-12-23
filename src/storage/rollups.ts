@@ -32,6 +32,11 @@ import {
   resolveAuthModeFromCliLogs,
 } from "../collectors/cli-log.js";
 import {
+  dedupeGeminiOtelEntries,
+  parseGeminiOtelEntry,
+  parseJsonObjectsWithOffset,
+} from "../collectors/gemini-otel.js";
+import {
   getAgyBrainDir,
   getAgyHistoryPath,
   getDefaultGeminiTelemetryPath,
@@ -635,6 +640,58 @@ function parseUsageLogLine(line: string, salt: string): UsageRecord | null {
   }
 }
 
+async function readOtelIncrementalObjects(
+  filePath: string,
+  watermark?: SourceWatermark,
+): Promise<{
+  objects: Record<string, unknown>[];
+  newOffset: number;
+  mtimeMs: number;
+  resetRequired: boolean;
+} | null> {
+  let st;
+  try {
+    st = await stat(filePath);
+  } catch {
+    return null;
+  }
+
+  if (watermark && st.size === watermark.byte_offset && st.mtimeMs === watermark.mtime_ms) {
+    return {
+      objects: [],
+      newOffset: watermark.byte_offset,
+      mtimeMs: st.mtimeMs,
+      resetRequired: false,
+    };
+  }
+
+  const startOffset =
+    watermark && st.size >= watermark.byte_offset ? watermark.byte_offset : 0;
+  const resetRequired = Boolean(watermark && st.size < watermark.byte_offset);
+  const bytesToRead = st.size - startOffset;
+
+  if (bytesToRead <= 0) {
+    return { objects: [], newOffset: st.size, mtimeMs: st.mtimeMs, resetRequired };
+  }
+
+  const fh = await open(filePath, "r");
+  try {
+    const buf = Buffer.alloc(bytesToRead);
+    const { bytesRead } = await fh.read(buf, 0, bytesToRead, startOffset);
+    const text = buf.subarray(0, bytesRead).toString("utf8");
+    const parsed = parseJsonObjectsWithOffset(text);
+    const consumedBytes = Buffer.byteLength(text.slice(0, parsed.consumedChars), "utf8");
+    return {
+      objects: parsed.objects,
+      newOffset: startOffset + consumedBytes,
+      mtimeMs: st.mtimeMs,
+      resetRequired,
+    };
+  } finally {
+    await fh.close();
+  }
+}
+
 function parseOtelLine(line: string, salt: string): UsageRecord | null {
   const trimmed = line.trim();
   if (!trimmed) {
@@ -941,13 +998,13 @@ export async function queryRollups(
         anyNewData = true;
       }
 
-      // 2. Incremental gemini-otel
+      // 2. Incremental gemini-otel (supports JSONL + multi-line pretty JSON + paired-event dedupe)
       const prevOtelWm = useDiskRollups ? watermarks.sources["gemini_otel"] : undefined;
-      const otelInc = await readFileIncrementalLines(otelPath, prevOtelWm);
-      if (otelInc && otelInc.lines.length > 0) {
+      const otelInc = await readOtelIncrementalObjects(otelPath, prevOtelWm);
+      if (otelInc && otelInc.objects.length > 0) {
         const parsedRecords: UsageRecord[] = [];
-        for (const line of otelInc.lines) {
-          const rec = parseOtelLine(line, salt);
+        for (const entry of dedupeGeminiOtelEntries(otelInc.objects)) {
+          const rec = parseGeminiOtelEntry(entry, salt);
           if (rec) parsedRecords.push(rec);
         }
         if (

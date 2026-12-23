@@ -57,8 +57,6 @@ export interface TelemetryManageResult {
   ok: boolean;
 }
 
-const DEFAULT_GEMINI_TELEMETRY_OUTFILE = "~/.gemini/telemetry_stats.jsonl";
-
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -74,24 +72,38 @@ export function resolveTelemetrySettingsPath(options?: {
   return join(home, ".gemini", "settings.json");
 }
 
-export function resolveTelemetryOutfile(outfile?: string): string {
+function expandLeadingTilde(rawPath: string, homeDir?: string): string {
+  const home = homeDir ?? homedir();
+  if (rawPath === "~") {
+    return resolve(home);
+  }
+  if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
+    return join(home, rawPath.slice(2));
+  }
+  return rawPath;
+}
+
+export function resolveTelemetryOutfile(outfile?: string, homeDir?: string): string {
   if (outfile && outfile.trim().length > 0) {
-    return outfile.trim();
+    return expandLeadingTilde(outfile.trim(), homeDir);
   }
   const envOverride = process.env.AGYCRAFT_GEMINI_OTEL_PATH;
   if (envOverride && envOverride.trim().length > 0) {
     return getDefaultGeminiTelemetryPath();
   }
-  return DEFAULT_GEMINI_TELEMETRY_OUTFILE;
+  return join(homeDir ?? homedir(), ".gemini", "telemetry_stats.jsonl");
 }
 
-export function buildSafeTelemetryConfig(options?: { outfile?: string }): TelemetryConfig {
+export function buildSafeTelemetryConfig(options?: {
+  outfile?: string;
+  homeDir?: string;
+}): TelemetryConfig {
   return {
     enabled: true,
     target: "local",
     otlpEndpoint: "",
     logPrompts: false,
-    outfile: resolveTelemetryOutfile(options?.outfile),
+    outfile: resolveTelemetryOutfile(options?.outfile, options?.homeDir),
   };
 }
 
@@ -188,7 +200,10 @@ export async function runTelemetryEnable(
     };
   }
 
-  const safeConfig = buildSafeTelemetryConfig({ outfile: options?.outfile });
+  const safeConfig = buildSafeTelemetryConfig({
+    outfile: options?.outfile,
+    homeDir: options?.homeDir,
+  });
 
   if (rawTelemetry === undefined) {
     root["telemetry"] = safeConfig;

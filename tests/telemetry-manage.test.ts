@@ -1,10 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
 import {
   buildSafeTelemetryConfig,
   formatTelemetryManageResult,
+  resolveTelemetryOutfile,
   resolveTelemetrySettingsPath,
   runTelemetryDisable,
   runTelemetryEnable,
@@ -57,11 +58,13 @@ describe("telemetry manage (enable / disable / status)", () => {
     const raw1 = await readFile(settingsPath, "utf8");
     expect(raw1.endsWith("\n")).toBe(true);
     expect(JSON.parse(raw1)).toEqual({
-      telemetry: buildSafeTelemetryConfig(),
+      telemetry: buildSafeTelemetryConfig({ homeDir: tempDir }),
     });
+    expect(isAbsolute(enableRes.outfile ?? "")).toBe(true);
+    expect(enableRes.outfile?.startsWith("~")).toBe(false);
 
     // Idempotent second call -> unchanged
-    const secondRes = await runTelemetryEnable({ settingsPath });
+    const secondRes = await runTelemetryEnable({ settingsPath, homeDir: tempDir });
     expect(secondRes.ok).toBe(true);
     expect(secondRes.status).toBe("unchanged");
 
@@ -106,8 +109,11 @@ describe("telemetry manage (enable / disable / status)", () => {
       target: "local",
       otlpEndpoint: "",
       logPrompts: false,
-      outfile: "~/.gemini/telemetry_stats.jsonl",
+      outfile: join(homedir(), ".gemini", "telemetry_stats.jsonl"),
     });
+    expect(resolveTelemetryOutfile("~/custom.jsonl", tempDir)).toBe(
+      join(tempDir, "custom.jsonl"),
+    );
   });
 
   it("disable safely removes telemetry while preserving other fields and handles missing/idempotent states", async () => {

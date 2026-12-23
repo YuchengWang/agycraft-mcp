@@ -24,6 +24,10 @@ import {
   type AnomalySummaryReport,
 } from "../analyzers/anomaly-summary.js";
 import {
+  inspectTelemetryHealth,
+  type TelemetryHealthReport,
+} from "../analyzers/telemetry-health.js";
+import {
   extractTranscriptTailLifecycleMetrics,
   findLatestTranscriptPath,
 } from "./hook-check.js";
@@ -90,6 +94,7 @@ export interface DoctorReport {
   rules_and_skills_audit?: RulesAndSkillsAuditReport;
   mcp_audit?: DoctorMcpAuditSummary;
   anomaly_summary?: AnomalySummaryReport;
+  telemetry_health?: TelemetryHealthReport;
 }
 
 export interface DoctorOptions {
@@ -102,6 +107,8 @@ export interface DoctorOptions {
   rollupsDir?: string;
   snapshotsDir?: string;
   brainDir?: string | null;
+  usageLogPath?: string;
+  geminiOtelPath?: string;
   authMode?: AuthMode;
   channels?: ChannelsSnapshot | ChannelRegistry;
   nowMs?: number;
@@ -944,6 +951,17 @@ export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> 
     });
   }
 
+  // 9.6 AGY usage hook & Gemini CLI OTel telemetry health check
+  const telemetryHealth = await inspectTelemetryHealth({
+    homeDir: home,
+    env,
+    usageLogPath: options?.usageLogPath,
+    geminiOtelPath: options?.geminiOtelPath,
+    nowMs: options?.nowMs,
+    lang: locale,
+  });
+  checks.push(...telemetryHealth.checks);
+
   // 10. Safety guardrail check
   checks.push({
     id: "git_safety_guardrail",
@@ -971,6 +989,7 @@ export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> 
     rules_and_skills_audit: rulesAndSkillsAudit,
     mcp_audit: mcpAuditSummary,
     anomaly_summary: anomalySummary,
+    telemetry_health: telemetryHealth,
   };
 }
 
